@@ -62,7 +62,9 @@ def main() -> None:
         health = client.get("/api/health")
         assert health.status_code == 200 and health.json()["ok"], health.text
         if importlib.util.find_spec("gradio") is None:
-            assert client.get("/").status_code == 404, "没装 Gradio 时根路径上不该有界面"
+            index = client.get("/")  # 没有界面时根路径是一页 JSON 入口（第十轮体检 Q9），不是 404
+            assert index.status_code == 200, index.text
+            assert index.json()["ui"] is False, "没装 Gradio 时根路径上不该有界面"
     finally:
         service.close()
     print(f"wheel 冒烟测试通过：{cuemem.__file__}")

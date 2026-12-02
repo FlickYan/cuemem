@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Iterator
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -18,8 +19,9 @@ from dotenv import dotenv_values
 from fakes import TOY_CONVERSATION
 from typer.testing import CliRunner
 
+from cuemem import __version__
 from cuemem.cli import app
-from cuemem.config import load_settings
+from cuemem.config import DEFAULT_CONFIG, load_settings
 
 runner = CliRunner()
 
@@ -497,6 +499,31 @@ def test_doctor_reports_cache_sizes(
     assert "缓存2MB" in flat and "CUEMEM_TRACES_RETENTION_DAYS" not in flat
 
 
+def test_doctor_flags_large_traces_and_shows_the_oldest_day(
+    isolated_paths: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """第十轮体检 Q22：trace 里每次检索一行、是提问的全文，默认一直留着，以前 doctor 要缓存与
+    trace 合计超过 1 GiB 才提醒。现在总是写出最早一天的 trace 的日期，没设保留天数、只是 trace
+    就超过 100 MB 时也标黄。空目录不写日期、不出错。"""
+    flat = _flat(runner.invoke(app, ["doctor"]).output)
+    assert "trace0MB" in flat and "最早" not in flat
+    assert "CUEMEM_TRACES_RETENTION_DAYS" not in flat
+
+    traces = tmp_path / "traces"
+    traces.mkdir(exist_ok=True)
+    (traces / "20260102.jsonl").write_text("{}\n", "utf-8")
+    (traces / "notes.jsonl").write_text("{}\n", "utf-8")  # 不是按天的文件：不算日期
+    with (traces / "20251230.jsonl").open("wb") as sparse:  # 稀疏文件：不真的占 101 MB
+        sparse.truncate(101 * 2**20)
+    flat = _flat(runner.invoke(app, ["doctor"]).output)
+    assert "trace101MB" in flat and "最早2025-12-30" in flat
+    assert "CUEMEM_TRACES_RETENTION_DAYS" in flat
+
+    monkeypatch.setenv("CUEMEM_TRACES_RETENTION_DAYS", "30")
+    flat = _flat(runner.invoke(app, ["doctor"]).output)
+    assert "最早2025-12-30" in flat and "CUEMEM_TRACES_RETENTION_DAYS" not in flat
+
+
 @pytest.mark.filterwarnings(
     "ignore:Api key is used with an insecure connection", "ignore:Failed to obtain server version"
 )
@@ -538,6 +565,67 @@ def test_missing_key_gives_friendly_error(isolated_paths: None) -> None:
     result = runner.invoke(app, ["ingest", str(TOY_CONVERSATION)])
     assert result.exit_code == 1
     assert "DASHSCOPE_API_KEY" in result.output
+
+
+def test_failed_extraction_says_why_and_exits_1(
+    isolated_paths: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """有会话抽取失败时写出原因、退出码 1（第十轮体检 Q9）。以前没配 Key 的第一次运行只列出
+    会话 ID、说"下次运行会重试"，stderr 是空的，退出码 0。"""
+    from cuemem import cli
+
+    monkeypatch.setenv("CUEMEM_EMBEDDING__BACKEND", "hash")
+    monkeypatch.setenv("CUEMEM_EMBEDDING__DIM", "128")
+    monkeypatch.setattr(cli.console, "width", 300)
+    for command in (
+        ["ingest", str(TOY_CONVERSATION), "--consolidate"],
+        ["consolidate", "--space", "demo"],
+    ):
+        result = runner.invoke(app, command)
+        flat = _flat(result.output)
+        assert result.exit_code == 1, result.output
+        assert "5个会话抽取失败（MissingAPIKeyError" in flat, result.output
+        assert "cuememconsolidate--spacedemo" in flat and "cuememdoctor" in flat
+        assert "下次运行会重试" not in flat
+
+
+def test_import_consolidate_reports_failed_extraction(
+    isolated_paths: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """cuemem import --consolidate 同样：抽取失败时写出原因、退出码 1（以前什么都不说）。"""
+    monkeypatch.setenv("CUEMEM_EMBEDDING__BACKEND", "hash")
+    monkeypatch.setenv("CUEMEM_EMBEDDING__DIM", "128")
+    assert runner.invoke(app, ["ingest", str(TOY_CONVERSATION)]).exit_code == 0
+    exported = tmp_path / "demo.json"
+    result = runner.invoke(app, ["export", "--space", "demo", "--out", str(exported)])
+    assert result.exit_code == 0, result.output
+    result = runner.invoke(app, ["import", str(exported), "--space", "copy", "--consolidate"])
+    assert result.exit_code == 1, result.output
+    assert "个会话抽取失败（MissingAPIKeyError" in _flat(result.output)
+    assert runner.invoke(app, ["import", str(exported), "--space", "plain"]).exit_code == 0
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        (b"hello", "不是有效的对话文件"),
+        (b'{"messages": [{"role": "user", "content": "SECRET-TEXT"}]}', "space_id"),
+        (b'{"space_id": 7, "sessions": "SECRET-TEXT"}', "sessions"),
+        (b"\xff\xfe", "不是 UTF-8 文本"),
+    ],
+)
+def test_bad_ingest_file_is_a_few_lines(
+    isolated_paths: None, tmp_path: Path, content: bytes, expected: str
+) -> None:
+    """cuemem ingest 的文件不是对话格式：几行说明、退出码 1（第十轮体检 Q9；以前是三十多行带
+    源码的调用栈）。不回显文件里的值。"""
+    bad = tmp_path / "bad.json"
+    bad.write_bytes(content)
+    result = runner.invoke(app, ["ingest", str(bad)])
+    assert result.exit_code == 1 and isinstance(result.exception, SystemExit), result.output
+    assert "Traceback" not in result.output and "SECRET-TEXT" not in result.output
+    assert expected in result.output and "错误：" in result.output
+    assert len(result.output.strip().splitlines()) <= 6, result.output
 
 
 def test_configure_writes_keys(env_path: Path) -> None:
@@ -1195,15 +1283,74 @@ def test_bad_log_level_is_refused(served: list[Any], monkeypatch: pytest.MonkeyP
 
 
 def test_access_log_flags(served: list[Any], monkeypatch: pytest.MonkeyPatch) -> None:
-    """--access-log/--no-access-log：serve 默认不记（与以前相同），proxy 默认记。serve 加了
-    --access-log 时 uvicorn 用 INFO 级别（访问日志是 INFO）。"""
+    """--access-log/--no-access-log：serve 默认不记（与以前相同），proxy 默认记。要访问日志时
+    uvicorn 用 INFO 级别（访问日志是 INFO）。
+
+    第十轮体检 Q9：两个命令都给 log_config=None，uvicorn 不装自己的处理器，启动信息与访问日志
+    走 root 的那一个（stderr，带时间、级别与名字；以前是 uvicorn 自己的格式，访问日志在 stdout）。
+    proxy 因此也要给级别：root 默认 WARNING，不给时默认开着的访问日志就没了。"""
     options: list[dict[str, Any]] = []
     monkeypatch.setattr("uvicorn.run", lambda app_, **kwargs: options.append(kwargs))
     serve = ["serve", "--no-ui", "--scenario", "plain"]
     for command in (serve, [*serve, "--access-log"], ["proxy"], ["proxy", "--no-access-log"]):
         assert runner.invoke(app, command).exit_code == 0
     picked = [(o["access_log"], o.get("log_level")) for o in options]
-    assert picked == [(False, "warning"), (True, "info"), (True, None), (False, None)]
+    assert picked == [(False, "warning"), (True, "info"), (True, "info"), (False, "warning")]
+    assert [o.get("log_config", "default") for o in options] == [None] * 4
+
+
+def test_uvicorn_logs_go_through_the_root_logger() -> None:
+    """log_config=None 加上 log_level="info"：uvicorn 的访问日志没有自己的处理器、传到 root，
+    root 是 WARNING 时 INFO 也出得来（cuemem serve --access-log 与 cuemem proxy 给的参数）。"""
+    import logging
+
+    import uvicorn
+
+    loggers = [logging.getLogger(name) for name in ("uvicorn", "uvicorn.error", "uvicorn.access")]
+    before = [(log.level, log.propagate, list(log.handlers)) for log in loggers]
+    try:
+        for log in loggers:  # 别的测试起过 uvicorn 时留下的设置
+            log.handlers.clear()
+            log.propagate = True
+            log.setLevel(logging.NOTSET)
+        uvicorn.Config(lambda *_: None, log_config=None, access_log=True, log_level="info")
+        access = logging.getLogger("uvicorn.access")
+        assert access.isEnabledFor(logging.INFO) and access.propagate and not access.handlers
+        assert logging.getLogger("uvicorn.error").isEnabledFor(logging.INFO)
+    finally:
+        for log, (level, propagate, handlers) in zip(loggers, before, strict=True):
+            log.setLevel(level)
+            log.propagate = propagate
+            log.handlers[:] = handlers
+
+
+@pytest.mark.parametrize(
+    ("command", "port"), [(["serve", "--no-ui", "--scenario", "plain"], 7860), (["proxy"], 8787)]
+)
+def test_metrics_flag_and_environment(
+    served: list[Any], monkeypatch: pytest.MonkeyPatch, command: list[str], port: int
+) -> None:
+    """GET /metrics 默认没有（第十轮体检 Q18）：--metrics 或 CUEMEM_METRICS=1 才提供，启动时写出
+    地址；CUEMEM_METRICS 写错时说明并退出（退出码 1），不启动。"""
+    from fastapi.testclient import TestClient
+
+    def scrape() -> int:
+        client = TestClient(served.pop(), base_url=f"http://127.0.0.1:{port}")
+        return client.get("/metrics").status_code
+
+    result = runner.invoke(app, command)
+    assert result.exit_code == 0 and "/metrics" not in result.output and scrape() == 404
+    result = runner.invoke(app, [*command, "--metrics"])
+    assert result.exit_code == 0, result.output
+    assert f"http://127.0.0.1:{port}/metrics" in _flat(result.output) and scrape() == 200
+    monkeypatch.setenv("CUEMEM_METRICS", "true")
+    assert runner.invoke(app, command).exit_code == 0 and scrape() == 200
+    monkeypatch.setenv("CUEMEM_METRICS", "0")
+    assert runner.invoke(app, command).exit_code == 0 and scrape() == 404
+    monkeypatch.setenv("CUEMEM_METRICS", "maybe")
+    result = runner.invoke(app, command)
+    assert result.exit_code == 1 and served == [], result.output
+    assert "CUEMEM_METRICS" in _flat(result.output) and "maybe" in result.output
 
 
 @pytest.mark.parametrize("command", [["serve", "--no-ui", "--scenario", "plain"], ["proxy"]])
@@ -1539,6 +1686,46 @@ def test_keys_add_max_spaces_and_the_any_agent_reminder(
     assert runner.invoke(app, ["keys", "add", "d", "--user", "d", "--max-spaces", "0"]).exit_code
 
 
+def test_keys_add_max_daily_tokens_and_usage_by_key(
+    isolated_paths: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """keys add --max-daily-tokens 写进令牌文件（keys list 列出）；cuemem usage --by-key 列出今天
+    记忆代理按令牌记的 token 数，没有记录时说明、不在账本里建表（第十轮体检 Q19）。"""
+    from cuemem.api.auth import Keys
+    from cuemem.llm.ledger import Ledger
+
+    path = tmp_path / "keys.yaml"
+    monkeypatch.setenv("CUEMEM_API_KEYS_FILE", str(path))
+    added = runner.invoke(
+        app, ["keys", "add", "metered", "--user", "*", "--max-daily-tokens", "2000000"]
+    )
+    assert added.exit_code == 0, added.output
+    plain = runner.invoke(app, ["keys", "add", "plain", "--user", "bob", "--agent", "shop"])
+    assert plain.exit_code == 0, plain.output
+    keys = Keys.parse(path.read_text(encoding="utf-8"))
+    assert [p.max_daily_tokens for _, p in keys.scoped] == [2000000, None]
+    assert "max_daily_tokens: 2000000" in path.read_text(encoding="utf-8")
+    listed = runner.invoke(app, ["keys", "list"])
+    assert "每日" in listed.stdout and "2000000" in listed.stdout  # 窄的终端里表头折成两行
+    refused = runner.invoke(app, ["keys", "add", "x", "--user", "x", "--max-daily-tokens", "0"])
+    assert refused.exit_code != 0
+
+    empty = runner.invoke(app, ["usage", "--by-key"])
+    assert empty.exit_code == 0 and "没有按令牌记的用量" in _flat(empty.stdout)
+    ledger_path = tmp_path / "ledger"
+    conn = sqlite3.connect(ledger_path)
+    assert "key_usage" not in {n for (n,) in conn.execute("SELECT name FROM sqlite_master")}
+    conn.close()
+    ledger = Ledger(ledger_path)
+    ledger.add_key_usage("metered", datetime.now().date().isoformat(), 163)
+    ledger.add_key_usage("metered", datetime.now().date().isoformat(), 0, unmetered=True)
+    ledger.add_key_usage("old", "2020-01-01", 5)
+    ledger.close()
+    shown = runner.invoke(app, ["usage", "--by-key"])
+    assert shown.exit_code == 0, shown.output
+    assert "metered" in shown.stdout and "163" in shown.stdout and "old" not in shown.stdout
+
+
 def test_keys_add_says_where_the_file_is_and_never_makes_directories(
     clean_env: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1721,6 +1908,23 @@ def test_serve_offers_mcp_over_http(served: list[Any]) -> None:
     with_mcp, without = (TestClient(a, base_url="http://127.0.0.1:7860") for a in served)
     assert with_mcp.post("/mcp", json={}).status_code == 400
     assert without.post("/mcp", json={}).status_code == 404
+    # 没有界面时根路径是一页入口（第十轮体检 Q9，以前 404）；别的网站发来的请求照旧 403
+    index = with_mcp.get("/")
+    assert index.status_code == 200 and index.json() == {
+        "name": "cuemem",
+        "version": __version__,
+        "ui": False,
+        "ui_hint": "The browser UI is off: the server was started with --no-ui.",
+        "docs": "/docs",
+        "health": "/api/health",
+        "ready": "/api/ready",
+        "memory_api": "/api/v1",
+        "openai_proxy": "/v1",
+        "mcp": "/mcp",
+    }
+    assert "mcp" not in without.get("/").json()
+    assert with_mcp.get("/", headers={"Origin": "https://evil.example"}).status_code == 403
+    assert "/" not in with_mcp.get("/openapi.json").json()["paths"]
 
 
 def test_serve_falls_back_to_the_plain_assistant_outside_a_checkout(
@@ -1759,7 +1963,10 @@ def test_serve_without_the_ui_extra_serves_the_api(
     client = TestClient(app_, headers={"Host": "127.0.0.1:7860"})
     assert client.get("/api/health").status_code == 200
     assert client.get("/v1/models").status_code == 200
-    assert client.get("/").status_code == 404  # 根路径上没有界面
+    index = client.get("/")  # 根路径上没有界面：说明怎么装（第十轮体检 Q9，以前 404）
+    assert index.status_code == 200 and index.json()["ui"] is False
+    assert "uv sync --extra ui" in index.json()["ui_hint"]
+    assert index.json()["version"] == __version__ and "build" not in index.json()
 
 
 def test_eval_commands_say_which_extra_to_install(
@@ -2197,3 +2404,134 @@ def test_eval_errors_are_listed_once_per_message(
     assert "另有1种报错" in out and "fixed" not in out
     _print_errors(tmp_path)
     assert "B4×1：RuntimeError:[boom]" in _flat(capsys.readouterr().out)
+
+
+def test_mcp_expires_old_traces_when_it_starts(
+    isolated_paths: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """第十轮体检 Q12：stdio 的 cuemem mcp 独占数据目录、旁边不会有 serve，以前却不起清理线程：
+    设了 CUEMEM_TRACES_RETENTION_DAYS（或 CUEMEM_EXPIRED_RETENTION_DAYS）也一直不删。现在与
+    serve、proxy 一样启动时删一遍（在线程里，不耽误 MCP 的 initialize），退出时线程停下。"""
+    import threading
+
+    monkeypatch.setenv("CUEMEM_EMBEDDING__BACKEND", "hash")
+    monkeypatch.setenv("CUEMEM_EMBEDDING__DIM", "128")
+    monkeypatch.setenv("CUEMEM_TRACES_RETENTION_DAYS", "1")
+    traces = tmp_path / "traces"
+    traces.mkdir()
+    old = traces / "20200101.jsonl"
+    old.write_text('{"name": "retrieve", "attrs": {"space": "s", "question": "hi"}}\n', "utf-8")
+    ran: list[str] = []
+
+    class Server:
+        def run(self, transport: str) -> None:
+            deadline = time.monotonic() + 5
+            while old.exists() and time.monotonic() < deadline:  # 等清理线程的第一遍
+                time.sleep(0.01)
+            ran.append(transport)
+
+    monkeypatch.setattr("cuemem.api.mcp.build_server", lambda service, space: Server())
+    result = runner.invoke(app, ["mcp"])
+    assert result.exit_code == 0, result.output
+    assert ran == ["stdio"] and not old.exists()
+    assert result.stdout == ""  # stdout 是 MCP 的通道
+    assert not any(t.name == "cuemem-mcp-sweep" and t.is_alive() for t in threading.enumerate())
+
+
+GATEWAY_ROLES = """\
+providers:
+  gateway: {base_url: https://llm.example.com/v1, api_key_env: GATEWAY_API_KEY, max_concurrency: 4}
+models:
+  my-chat:
+    provider: gateway
+    model_id: vendor/chat-model
+    context_window: 128000
+    price: {input: 0.5, output: 1.5}
+roles:
+  extractor: {model: my-chat}
+  planner: {model: my-chat}
+  reader: {model: my-chat}
+  vlm: {model: my-chat}
+  captioner: {model: my-chat}
+  judge: {model: my-chat}
+  agent: {model: my-chat, max_tokens: 1200}
+"""
+
+
+def _doctor(preset: str | Path | None) -> Any:
+    """cuemem [--preset P] doctor。--preset 把 CUEMEM_PRESET 写进进程的环境变量：这里经 env 交给
+    CliRunner 记下原值，调用结束时还原，不留给后面的测试。"""
+    args = ["--preset", str(preset), "doctor"] if preset else ["doctor"]
+    return runner.invoke(app, args, env={"CUEMEM_PRESET": str(preset) if preset else None})
+
+
+def test_doctor_warns_about_unknown_preset_keys(isolated_paths: None, tmp_path: Path) -> None:
+    """自己写的预设里写错的键（max_concurency、embeding）加载时被悄悄丢掉，用的仍是默认值；
+    doctor 逐个指出来、给出最像的键，退出码不变（第十轮体检 Q15）。CUEMEM_CONFIG 的文件同样查。"""
+    preset = tmp_path / "typo.yaml"
+    preset.write_text(
+        "providers:\n"
+        "  gateway: {base_url: https://llm.example.com/v1, api_key_env: GATEWAY_API_KEY,"
+        " max_concurency: 4}\n"
+        "embeding: {backend: hash}\n",
+        "utf-8",
+    )
+    result = _doctor(preset)
+    assert result.exit_code == 0, result.output
+    flat = _flat(result.output)
+    assert "里有不认识的键providers.gateway.max_concurency" in flat
+    assert "（是不是providers.gateway.max_concurrency？），已忽略" in flat
+    assert "里有不认识的键embeding（是不是embedding？），已忽略" in flat
+
+    config = tmp_path / "config.yaml"
+    config.write_text(DEFAULT_CONFIG.read_text("utf-8") + "zzzzzz: 1\n", "utf-8")  # 它替换默认配置
+    result = runner.invoke(app, ["doctor"], env={"CUEMEM_CONFIG": str(config)})
+    assert result.exit_code == 0, result.output
+    assert "里有不认识的键zzzzzz，已忽略" in _flat(result.output)  # 没有相近的键时不带括号
+
+
+@pytest.mark.parametrize("preset", [None, "openai", "ollama", "deepseek", "qwen"])
+def test_doctor_is_quiet_for_packaged_presets(isolated_paths: None, preset: str | None) -> None:
+    """随包发布的默认配置与四个预设没有不认识的键：doctor 不提醒。"""
+    result = _doctor(preset)
+    assert result.exit_code == 0, result.output
+    assert "不认识的键" not in result.output
+
+
+def test_doctor_shows_rerank_multimodal_and_fallback(
+    isolated_paths: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """doctor 写出图片向量、重排与兜底模型（第十轮体检 Q15）：预设只换了七个角色时这三处仍是默认
+    供应商，以前 doctor 不显示它们；兜底模型的供应商还被标成（未使用），缺 Key 也没人提醒。"""
+    monkeypatch.setenv("CUEMEM_EMBEDDING__BACKEND", "hash")
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "sk-test")
+    partial = tmp_path / "partial.yaml"
+    partial.write_text(GATEWAY_ROLES, "utf-8")
+    result = _doctor(partial)
+    assert result.exit_code == 0, result.output
+    flat = _flat(result.output)
+    assert "图片向量：tongyi-embedding-vision-plus（qwen）" in flat
+    assert "重排：qwen3-rerank（qwen）" in flat
+    assert (
+        "兜底模型：deepseek-flash（deepseek），未设置DEEPSEEK_API_KEY；"
+        "不用兜底时设consolidation.fallback_model:null"
+    ) in flat
+
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test")  # 有 Key 时只写是哪个模型
+    flat = _flat(_doctor(partial).output)
+    assert "兜底模型：deepseek-flash（deepseek）" in flat
+    assert "未设置DEEPSEEK_API_KEY" not in flat
+
+    full = tmp_path / "full.yaml"
+    full.write_text(
+        GATEWAY_ROLES + "multimodal_embedding: {backend: none}\n"
+        "rerank: {provider: null}\n"
+        "consolidation: {fallback_model: null}\n",
+        "utf-8",
+    )
+    result = _doctor(full)
+    assert result.exit_code == 0, result.output
+    flat = _flat(result.output)
+    assert "图片向量：关" in flat
+    assert "重排：关" in flat
+    assert "兜底模型：无" in flat

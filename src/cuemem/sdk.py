@@ -59,7 +59,7 @@ import httpx2
 from pydantic import Field, TypeAdapter, ValidationError
 
 from cuemem._async import AsyncMethods
-from cuemem.config import Settings, load_settings, presets, unknown_keys
+from cuemem.config import ConsolidationConfig, Settings, load_settings, presets, unknown_keys
 from cuemem.core.ids import sortable_session_id, stable_id
 from cuemem.core.models import (
     Answer,
@@ -73,6 +73,7 @@ from cuemem.core.models import (
     TurnMeta,
 )
 from cuemem.core.timeutil import naive_local, normalize_expiry
+from cuemem.core.trace import record_event
 from cuemem.core.types import PeakPolicy, Router
 from cuemem.errors import ConcurrentWriteError, IdempotencyConflictError, SessionLimitError
 from cuemem.expiry import Sources as _Sources
@@ -90,6 +91,9 @@ logger = logging.getLogger(__name__)
 IDLE_CLOSED_KEPT = 10_000  # 记着多少个闲置结束的 run（见 close_idle_runs），之后再 add 时重新打开
 SearchMode = Literal["auto", "l0", "l1", "l2"]
 AnswerMode = Literal["auto", "l0", "l1", "l2", "agent", "hatch"]
+# context 的 max_chars：不小于 1000 的整数（MEMORY_NOTE 有 411 个字符，画像还可能很长，再小连
+# 一条记忆都放不下）；不认 True、"8000"、8000.0。/api/v1 的请求模型用同一个类型
+MaxChars = Annotated[int | None, Field(ge=1000, strict=True)]
 MinLevel = Literal["l0", "l1"]  # search 的 min_level（签名里照写 Literal：客户端不导入这里）
 # 控制器的 λ（按需付费的权重）：不小于 0 的有限数。/api/v1 的请求模型用同一个类型
 Lam = Annotated[float | None, Field(ge=0, allow_inf_nan=False)]
@@ -104,15 +108,35 @@ _IMAGE_SUFFIX = {
 }
 
 
+# user_id、agent_id 与 run_id 最多这么多个字符（第十轮体检 Q7）。ID 写在每句发言、每条事实、每个
+# 向量的附加信息与 trace 里：以前不限，一个 1 MiB 的 user 每个请求让数据库长 16 到 30 MB。邮箱
+# （最长 254）与 UUID 都放得下；按字符算，UTF-8 下最多约 1 KiB
+MAX_ID_CHARS = 256
+
+
 def space_for(user_id: str | None = None, agent_id: str | None = None) -> str:
     """user_id、agent_id → 记忆空间 ID。两者都给时是这个 Agent 对这个用户的记忆。
 
     "/" 是分隔符，所以 ID 里的 "/" 与 "%" 先转义（URL 的百分号编码）：否则 user_id="agent/x"
-    与 agent_id="x" 会落进同一个空间。不含这两个字符的 ID 原样保留（"alice" 还是 "alice"）。"""
+    与 agent_id="x" 会落进同一个空间。不含这两个字符的 ID 原样保留（"alice" 还是 "alice"）。
+    超过 MAX_ID_CHARS 个字符的、有落单代理项（编不成 UTF-8）的 ID 报 ValueError（各个接口上是
+    400），出错里不写 ID 本身。"""
     # 别的类型（user_id=42）以前在 _part 里 AttributeError；/api/v1 的请求校验报 ValueError
     for name, value in (("user_id", user_id), ("agent_id", agent_id)):
         if value is not None and not isinstance(value, str):
             raise ValueError(f"{name} must be a string")
+        if value is not None and len(value) > MAX_ID_CHARS:
+            raise ValueError(
+                f"{name} must be at most {MAX_ID_CHARS} characters (got {len(value)})."
+            )
+        if value is not None and not value.isascii():
+            try:  # 落单的代理项（JSON 里的 \ud83d）：之后算空间的散列时才出错，记忆代理上是 500
+                value.encode("utf-8")
+            except UnicodeEncodeError:
+                raise ValueError(
+                    f"{name} must be a string of well-formed Unicode text (it has an unpaired "
+                    "surrogate)."
+                ) from None
     if user_id and agent_id:
         return f"{_part(agent_id)}/{_part(user_id)}"
     if user_id:
@@ -129,19 +153,36 @@ def space_owner(space: str) -> tuple[str | None, str | None] | None:
     （space_for("x", "agent")）也落在这里，但不能因此算作用户 x 的，否则只能访问用户 x 的令牌
     借 agent_id="agent" 就读到了 Agent x 的记忆。不是由 space_for 得来的空间（评测、手工起的名字
     里有两个以上的 "/"，或者 "%" 的写法与 space_for 不同）返回 None。解出来的 ID 再过一遍
-    space_for，逐字相同才算。"""
-    left, slash, right = space.partition("/")
-    owner: tuple[str | None, str | None]
-    if not slash:
-        owner = (_unpart(space), None)
-    elif left == "agent":
-        owner = (None, _unpart(right))
-    else:
-        owner = (_unpart(right), _unpart(left))
+    space_for，逐字相同才算。ID 超过 MAX_ID_CHARS 个字符的空间（有这个上限之前建的）也返回
+    None：限定作用域的令牌用不了它，管理令牌按空间 ID 照常能读、导出与遗忘。"""
+    owner = _owner(space)
     try:
         return owner if space_for(*owner) == space else None
-    except ValueError:  # 空的 ID
+    except ValueError:  # 空的 ID、超过 MAX_ID_CHARS 个字符的 ID
         return None
+
+
+def ids_too_long(space: str) -> bool:
+    """这个空间解回的 user_id 或 agent_id 超过 MAX_ID_CHARS 个字符（space_owner 因此是 None）：
+    接口据此回 400 而不是 403。"""
+    return any(part is not None and len(part) > MAX_ID_CHARS for part in _owner(space))
+
+
+def check_run_id(run_id: str | None) -> None:
+    """add、open_run 的 run_id 最多 MAX_ID_CHARS 个字符（ValueError，与 user_id 相同）：它写在
+    这个会话的每句发言上。只在写入时查：已有的更长的会话照常能检索、结束与遗忘。"""
+    if isinstance(run_id, str) and len(run_id) > MAX_ID_CHARS:
+        raise ValueError(f"run_id must be at most {MAX_ID_CHARS} characters (got {len(run_id)}).")
+
+
+def _owner(space: str) -> tuple[str | None, str | None]:
+    """空间 ID 照 space_for 的写法拆回的（user_id，agent_id），不检查（见 space_owner）。"""
+    left, slash, right = space.partition("/")
+    if not slash:
+        return (_unpart(space), None)
+    if left == "agent":
+        return (None, _unpart(right))
+    return (_unpart(right), _unpart(left))
 
 
 def _part(value: str) -> str:
@@ -169,6 +210,8 @@ class Memory:
     {"roles": {"reader": {"model": "qwen3.8-flash"}}}；有不认识的键（写错的、Mem0 格式的配置）时
     报 ValueError，不悄悄用默认的模型供应商（见 _check_config）；home：数据目录（默认 CUEMEM_HOME，
     源码仓库里是仓库根目录，否则 ~/.cuemem）；instructions：给抽取的补充说明（记什么、不记什么）；
+    language：记忆用什么语言写（consolidation.language）："auto" 跟用户的语言，或语言名，如
+    "Japanese"；不传时按内置规则写成中文或英文；
     background：后台线程抽取事实（默认开）。
 
     peak_policy：DeepSeek 分时价格的高峰时段里需要真实调用时怎么办（默认配置的回答模型就是
@@ -186,6 +229,7 @@ class Memory:
         preset: str | None = None,
         home: str | Path | None = None,
         instructions: str | None = None,
+        language: str | None = None,
         background: bool = True,
         peak_policy: PeakPolicy | None = None,
         http_client: httpx2.Client | None = None,
@@ -204,6 +248,11 @@ class Memory:
             settings = load_settings(preset=preset, home=home, **overrides)
         if instructions is not None:  # 抽取的补充说明（Mem0 叫 custom_instructions）
             consolidation = settings.consolidation.model_copy(update={"instructions": instructions})
+            settings = settings.model_copy(update={"consolidation": consolidation})
+        if language is not None:  # 记忆用什么语言写；过一遍校验（压空白，空的当作没设）
+            consolidation = ConsolidationConfig.model_validate(
+                {**settings.consolidation.model_dump(), "language": language}
+            )
             settings = settings.model_copy(update={"consolidation": consolidation})
         self.settings = settings
         from cuemem.memory import MemorySystem
@@ -298,6 +347,7 @@ class Memory:
         同一个键只有一个写进去，别的回滚、按 duplicate 返回。
         """
         space = space_for(user_id, agent_id)
+        check_run_id(run_id)
         keyed: tuple[str, str] | None = None
         if idempotency_key is not None:  # 不给键时与以前完全相同，不多一次查询
             keyed = (
@@ -454,6 +504,7 @@ class Memory:
         30 分钟没有 add）的 run 先交给抽取，之后再 add 时重新打开（close_idle_runs）；本进程接手过
         的 run 同样（MemorySystem.resume_left_open）。"""
         space = space_for(user_id, agent_id)
+        check_run_id(run_id)
         rid = run_id or sortable_session_id("run", datetime.now())
         with self._runs_lock:
             self._make_room(space, rid)
@@ -846,13 +897,15 @@ class Memory:
         # 两次检索用同一个问题时间：改走 L1 时打包的是探针在这个时间打过分的候选
         when = moment if moment is not None else datetime.now()
         # 从检索到读出各句的 metadata 与画像一直持有读：改走 L1 时打包的是探针取到的记忆，两次检索
-        # 之间插进来的遗忘会让结果里留着已经删掉的事实与对话片段（见 MemorySystem.retrieve）
-        with self.system.reading(space):
+        # 之间插进来的遗忘会让结果里留着已经删掉的事实与对话片段（见 MemorySystem.retrieve）。
+        # 两次检索只写一条 retrieve trace（MemorySystem.retrieval_trace；以前各写一行）
+        with self.system.reading(space), self.system.retrieval_trace(space, query, mode):
             recall = self.system.retrieve(
                 space, query, question_time=when, mode=mode, router=router, lam=lam
             )
             raised = mode == "auto" and min_level == "l1" and recall.level == "l0"
             if raised:  # 与 evidence.recall_listing 的 at_least_l1 相同：不把探针的检索再做一遍
+                record_event("raised", level="l1")  # 这条 trace 里有两次检索
                 recall = self.system.retrieve(
                     space,
                     query,
@@ -881,16 +934,27 @@ class Memory:
         lam: float | None = None,
         min_level: Literal["l0", "l1"] = "l1",
         wrap: bool = True,
+        max_chars: int | None = None,
+        exclude_run_id: str | None = None,
     ) -> dict[str, Any]:
         """放进提示词的记忆（第六轮体检 P17）：记忆代理注入的同一段证据块（evidence.py 的
         evidence_from），不调用模型。带日期与有效状态的事实、按时间排列的对话片段、画像，记忆里的
         <memory、</memory 已经转义，开头的 MEMORY_NOTE 声明这些是资料、不是指令。自己拿 search
         的结果拼提示词时这些都没有。
 
-        返回 {context, level, reasons, recalled, see, refs}。wrap=True 时 context 包在
+        返回 {context, level, reasons, recalled, see, refs, truncated}。wrap=True 时 context 包在
         "<memory>\\n…\\n</memory>" 里（记忆代理放在最后一句用户消息开头的那段，去掉末尾的空行），
         wrap=False 时只有块本身；没有要给的内容时是空字符串。recalled 是条数（画像算一条），
         refs 是块里的编号 → 记忆 ID（Memory.get 认得）。
+
+        max_chars（第十轮体检 Q14）：context 最多这么多字符（wrap 时连同标签），给有固定预算的
+        调用方（Claude Code 的钩子输出上限是 10,000 字符）。放不下时整条去掉，从不截断一条的
+        中间：先是分数最低的对话片段，再是事实；编号仍然连续，recalled 与 refs 只算留下的，
+        truncated 是 True。开头的说明与画像不动，只剩它们还超出时原样给出（truncated 也是
+        True）。不小于 1000 的整数，否则 ValueError。不给时块与以前逐字相同、truncated 是 False。
+
+        exclude_run_id：这个 run（add 的 run_id）里的对话片段不参与检索：调用方的模型本来就
+        看得到当前这段对话，不必再给一遍。只排除原话，从它抽取的事实照常给出。
 
         与 search 相同，min_level="l1"（缺省）时控制器选了 L0 也改走 L1，reasons 写明；
         min_level="l0" 时照控制器的决定，与记忆代理逐字相同。过期的记忆不给，画像里也去掉。
@@ -899,6 +963,8 @@ class Memory:
         _valid("router", Router, router)
         _valid("min_level", MinLevel, min_level)
         lam = _valid("lam", Lam, lam)
+        _valid("max_chars", MaxChars, max_chars)
+        _valid("exclude_run_id", str | None, exclude_run_id)
         space = space_for(user_id, agent_id)
         moment = _moment("at", at)
         if not self.system.db.has_sessions(space):
@@ -909,6 +975,7 @@ class Memory:
                 "recalled": 0,
                 "see": False,
                 "refs": {},
+                "truncated": False,
             }
         from cuemem.evidence import context_evidence
 
@@ -921,6 +988,9 @@ class Memory:
             router=router,
             lam=lam,
             min_level=min_level,
+            max_chars=max_chars,
+            wrap=wrap,
+            exclude_run_id=exclude_run_id,
         )
         block = evidence.block
         return {
@@ -930,6 +1000,7 @@ class Memory:
             "recalled": evidence.recalled,
             "see": evidence.see,
             "refs": evidence.refs,
+            "truncated": evidence.truncated,
         }
 
     def answer(
@@ -1447,6 +1518,7 @@ class AsyncMemory(AsyncMethods):
         preset: str | None = None,
         home: str | Path | None = None,
         instructions: str | None = None,
+        language: str | None = None,
         background: bool = True,
         peak_policy: PeakPolicy | None = None,
         http_client: httpx2.Client | None = None,
@@ -1456,6 +1528,7 @@ class AsyncMemory(AsyncMethods):
             preset=preset,
             home=home,
             instructions=instructions,
+            language=language,
             background=background,
             peak_policy=peak_policy,
             http_client=http_client,

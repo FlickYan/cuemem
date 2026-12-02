@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import pytest
-from fakes import NO_BALANCE, FakeAPI
+from fakes import NO_BALANCE, FakeAPI, trace_lines
 from PIL import Image
 from scripted import ScriptedModel
 
@@ -29,11 +29,25 @@ from cuemem.config import PathsConfig, Settings
 from cuemem.embed import CachedEmbedder
 from cuemem.embed.base import EmbedKind
 from cuemem.errors import ConcurrentWriteError, EmbeddingAPIError, IdempotencyConflictError
-from cuemem.evidence import RAISED_REASON, format_profile, recall_listing, stored_text
+from cuemem.evidence import (
+    RAISED_REASON,
+    context_evidence,
+    format_profile,
+    recall_listing,
+    stored_text,
+)
 from cuemem.memory import _open_mark
 from cuemem.read.l1 import L1Config
 from cuemem.read.l2 import L2Config
-from cuemem.sdk import _key_hash, _matches, parse_messages, space_for
+from cuemem.sdk import (
+    MAX_ID_CHARS,
+    _key_hash,
+    _matches,
+    ids_too_long,
+    parse_messages,
+    space_for,
+    space_owner,
+)
 from cuemem.store.vector import VectorStore
 
 AUG = datetime(2026, 8, 1, 10, 0)
@@ -2359,6 +2373,7 @@ MEM0_CONFIG = {
     ("config", "said"),
     [
         ({"consolidation": {"instruction": "x"}}, "consolidation.instructions"),
+        ({"consolidation": {"langauge": "x"}}, "consolidation.language"),
         ({"retreival": {}}, "did you mean retrieval?"),
         ({"retrieval": {"controler": "v1.json"}}, "retrieval.controller"),
         (MEM0_CONFIG, 'Memory(preset="openai")'),
@@ -2387,6 +2402,57 @@ def test_unknown_config_keys_are_refused(
 
 
 HASH = {"embedding": {"backend": "hash", "dim": 64}}
+
+
+def test_language_keyword_config_key_and_environment_variable(
+    clean_env: None, fake_api: FakeAPI, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """记忆用什么语言写：Memory(language=...)、配置字典里的 consolidation.language 与环境变量
+    CUEMEM_CONSOLIDATION__LANGUAGE 都行，AsyncMemory 照传；不设时是 None（内置规则）。关键字
+    参数过一遍校验：只有空白的当作没设。"""
+
+    def language(config: Any = HASH, **kwargs: Any) -> str | None:
+        memory = Memory(
+            config,
+            home=tmp_path / "home",
+            http_client=fake_api.client(),
+            background=False,
+            **kwargs,
+        )
+        try:
+            assert memory.system.consolidator.extractor.language == (
+                memory.settings.consolidation.language
+            )
+            return memory.settings.consolidation.language
+        finally:
+            memory.close()
+
+    assert language() is None
+    assert language(language="Japanese") == "Japanese"
+    assert language(language=" auto\n") == "auto"
+    assert language(language="  ") is None
+    assert language({**HASH, "consolidation": {"language": "Korean"}}) == "Korean"
+    assert language({**HASH, "consolidation": {"language": "Korean"}}, language="auto") == "auto"
+    settings = Memory(HASH, home=tmp_path / "home", http_client=fake_api.client(), background=False)
+    settings.close()
+    assert language(settings.settings, language="Spanish") == "Spanish"  # Settings 对象也行
+    monkeypatch.setenv("CUEMEM_CONSOLIDATION__LANGUAGE", "Russian")
+    assert language() == "Russian"
+    monkeypatch.setenv("CUEMEM_CONSOLIDATION__LANGUAGE", "")
+    assert language() is None
+    monkeypatch.delenv("CUEMEM_CONSOLIDATION__LANGUAGE")
+
+    async def forwarded() -> str | None:
+        async with AsyncMemory(
+            HASH,
+            home=tmp_path / "home",
+            http_client=fake_api.client(),
+            background=False,
+            language="Japanese",
+        ) as memory:
+            return memory.sync.settings.consolidation.language
+
+    assert asyncio.run(forwarded()) == "Japanese"
 
 
 def test_config_dict_takes_the_vector_store_api_key(
@@ -2781,3 +2847,111 @@ def test_full_llm_cache_still_answers_and_accounts(
         assert rows() - before == 2
     warned = [r.getMessage() for r in caplog.records if "LLM 缓存写不进" in r.getMessage()]
     assert len(warned) == 1
+
+
+def test_ids_have_a_length_limit(memory: Memory) -> None:
+    """第十轮体检 Q7：user_id、agent_id 与写入时的 run_id 最多 MAX_ID_CHARS（256）个字符，更长
+    的 ValueError（出错里只有长度）。以前不限：ID 写在每句发言、每条事实、每个向量上。已有的
+    更长的空间解不回用户（space_owner 是 None：限定作用域的令牌用不了，管理令牌按空间 ID
+    照常访问）。"""
+    assert MAX_ID_CHARS == 256
+    long, fits = "u" * 257, "u" * 256
+    for args in ((long,), ("a", long), (None, long), (long, long)):
+        with pytest.raises(ValueError, match=r"at most 256 characters \(got 257\)") as caught:
+            space_for(*args)
+        assert long not in str(caught.value)
+    assert space_for(fits) == fits and space_for(fits, fits) == f"{fits}/{fits}"
+    assert space_for("/" * 256) == "%2F" * 256  # 按 ID 的字符数算，不按转义之后的
+    assert space_owner(fits) == (fits, None) and space_owner("u" * 300) is None
+    assert space_owner(f"bot/{long}") is None and space_owner(f"agent/{long}") is None
+    assert ids_too_long("u" * 300) and ids_too_long(f"bot/{long}") and ids_too_long(f"{long}/u")
+    assert not ids_too_long(fits) and not ids_too_long(f"{fits}/{fits}")
+    for call in (
+        lambda: memory.add("hi", user_id=long),
+        lambda: memory.search("hi", user_id=long),
+        lambda: memory.get_all(user_id="alice", agent_id=long),
+        lambda: memory.delete_all(user_id=long),
+        lambda: memory.add("hi", user_id="alice", run_id="r" * 257),
+        lambda: memory.open_run("r" * 257, user_id="alice"),
+    ):
+        with pytest.raises(ValueError, match="at most 256 characters"):
+            call()
+    # 第十轮复审：落单的代理项编不成 UTF-8，同样在这里拒绝（以前到算空间的散列时才出错）
+    for args in (("bo\ud83d",), ("alice", "a\udc00")):
+        with pytest.raises(ValueError, match="well-formed Unicode") as caught:
+            space_for(*args)
+        assert "\\ud" not in str(caught.value) and str(caught.value).isascii()
+    with pytest.raises(ValueError, match="well-formed Unicode"):
+        memory.add("hi", user_id="bo\ud83d")
+    assert space_for("张三😀") == "张三😀"
+    assert memory.system.db.space_ids() == []
+    added = memory.add("I live in Berlin", user_id=fits, run_id="r" * 256, infer=False)
+    assert added["session_id"] == "r" * 256
+    # 只在写入时查 run_id：更长的照常能查、能结束、能删（什么都没有）
+    assert memory.get_all(user_id=fits, run_id="r" * 300)["results"] == []
+    assert memory.delete_all(user_id=fits, run_id="r" * 300)["message"].startswith("No such run")
+
+
+def test_a_raised_search_writes_one_trace_line(memory: Memory) -> None:
+    """第十轮体检 Q22：控制器选了 L0、调用方改走 L1 时检索两次（探针，再打包它的候选），以前
+    两次各写一条 retrieve trace：提问的全文存了两遍（第二行的 mode 是 l1）。现在 SDK 的
+    search、context 与 recall_listing（MCP 与各集成的 recall）都只写一行，属性照旧是空间、提问
+    的原文与调用方的 mode，所以遗忘照旧找得到它与提问的查询向量。"""
+    memory.add("I like green tea", user_id="u", wait=True)
+    memory.add("I like chess", user_id="u", wait=True)
+    system = memory.system
+    traces = system.settings.paths.traces
+    hello = "Hi there"
+
+    def new(after: int) -> list[dict[str, Any]]:
+        return trace_lines(traces, "retrieve")[after:]
+
+    seen = len(new(0))
+    assert memory.search(hello, user_id="u")["reasons"] == [RAISED_REASON]
+    assert context_evidence(system, "u", hello).reasons == [RAISED_REASON]
+    assert recall_listing(system, "u", hello, at_least_l1=True)["level"] == "L1"
+    # context 的 max_chars、exclude_run_id（Q14）走的是同一段：也只写一行
+    fitted = context_evidence(system, "u", hello, max_chars=1000, exclude_run_id="no-such-run")
+    assert fitted.reasons == [RAISED_REASON]
+    raised = new(seen)
+    assert [line["attrs"] for line in raised] == [
+        {"space": "u", "question": hello, "mode": "auto"}
+    ] * 4
+    for line in raised:
+        assert [e["level"] for e in line["events"] if e["kind"] == "raised"] == ["l1"]
+
+    seen += 4  # 没有改走的检索：照旧一行，mode 是调用方给的
+    assert memory.search(hello, user_id="u", min_level="l0")["level"] == "L0"
+    assert memory.search("What do I like?", user_id="u", mode="l1")["level"] == "L1"
+    plain = new(seen)
+    assert [(line["attrs"]["question"], line["attrs"]["mode"]) for line in plain] == [
+        (hello, "auto"),
+        ("What do I like?", "l1"),
+    ]
+    assert not any(e["kind"] == "raised" for line in plain for e in line["events"])
+
+    # 遗忘照旧找得到：删除空间时这些行与提问的查询向量一起删掉
+    embedder = system.embedder
+    assert isinstance(embedder, CachedEmbedder) and embedder.cached([hello], "query")
+    memory.delete_all(user_id="u")
+    assert trace_lines(traces, "retrieve") == [] and not embedder.cached([hello], "query")
+
+
+def test_forget_removes_the_trace_of_a_raised_search(memory: Memory) -> None:
+    """改走 L1 的检索只写的那一行里照旧有它给出去的记忆的 ID 与提问的原文：遗忘那句话时这一行
+    与提问的查询向量一起删掉（第十轮体检 Q22）。"""
+    memory.add("Hello there, good morning to you!", user_id="u", wait=True)
+    memory.add("I like chess", user_id="u", wait=True)
+    system = memory.system
+    traces = system.settings.paths.traces
+    question = "Hello there, good morning to you!"  # 用户的原话又拿去检索（代理与 Agent 都这样）
+    found = memory.search(question, user_id="u")
+    assert found["results"] and found["reasons"] == [RAISED_REASON]
+    [line] = [t for t in trace_lines(traces, "retrieve") if t["attrs"]["question"] == question]
+    assert line["attrs"]["mode"] == "auto"
+    embedder = system.embedder
+    assert isinstance(embedder, CachedEmbedder) and embedder.cached([question], "query")
+    [turn] = [t for t in system.db.get_turns("u") if "good morning" in t.text]
+    system.forget("u", turn_ids=[turn.id])
+    left = "".join(p.read_text("utf-8") for p in traces.glob("*.jsonl"))
+    assert "good morning" not in left and not embedder.cached([question], "query")

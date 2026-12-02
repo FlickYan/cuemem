@@ -36,11 +36,15 @@ from cuemem.core.models import (
 )
 from cuemem.core.timeutil import expiry_instant, naive_local, valid_period
 from cuemem.core.trace import (
+    Trace,
     TraceSink,
     current_trace,
+    note,
     record_event,
+    span,
     start_trace,
     trace_queries,
+    write_trace,
 )
 from cuemem.core.types import AskMode, RecallMode
 from cuemem.embed import CachedEmbedder, build_embedder, build_image_embedder
@@ -307,6 +311,33 @@ class _ReadGate:
         finally:
             self._local.depth = depth
             if depth == 0:
+                with self._cond:
+                    self._readers -= 1
+                    self._cond.notify_all()
+
+    @contextmanager
+    def shared_now(self) -> Iterator[bool]:
+        """不等的 shared：别的线程正独占或等着独占（遗忘、删除空间进行中）时给 False，没拿到读；
+        否则与 shared 相同，给 True。"""
+        mine = self._writer == threading.get_ident() or getattr(self._local, "depth", 0) > 0
+        if not mine:
+            with self._cond:
+                if self._writer is not None or self._waiting:
+                    free = False
+                else:
+                    # 先占一个读：下面的 shared 重入时不用再等，期间遗忘进不来
+                    self._readers += 1
+                    free = True
+            if not free:
+                yield False
+                return
+            self._local.depth = 1
+        try:
+            with self.shared():  # 重入（或遗忘自己的读）
+                yield True
+        finally:
+            if not mine:
+                self._local.depth = 0
                 with self._cond:
                     self._readers -= 1
                     self._cond.notify_all()
@@ -739,11 +770,17 @@ class MemorySystem:
         self, space_id: str, session_id: str, *, wait: bool = False, submit: bool = True
     ) -> ConsolidationReport | None:
         """会话结束：登记巩固任务；wait=True 时同步巩固并返回报告，否则交给后台线程
-        （submit=False 时只登记，下次巩固或后台线程启动时完成）。"""
+        （submit=False 时只登记，下次巩固或后台线程启动时完成）。
+
+        空间里一个会话也没有时（没写过，或者删掉、重置之后还开着的会话在这时收尾）只去掉进行中的
+        登记，不登记任务、不巩固，返回空的报告（wait=True）：没有可抽取的，以前这里的巩固还会
+        给已经删掉的空间写下一行带着空间 ID 的 consolidate trace（第十轮复审 Q13）。"""
         with self._open_lock:
             self._open.discard((space_id, session_id))
             self._handed_over.pop((space_id, session_id), None)  # 见 open_session
             self.db.delete_meta(_open_mark(space_id, session_id))
+        if not self.db.has_sessions(space_id):
+            return ConsolidationReport(space_id) if wait else None
         self.consolidator.enqueue(space_id, [session_id])
         if wait:
             return self.consolidate(space_id)
@@ -821,6 +858,49 @@ class MemorySystem:
         """在独占（_exclusive）里调用：提交与加一之间没有读取能开始。"""
         with self._gates_guard:
             self._forget_epochs[space_id] = self._forget_epochs.get(space_id, 0) + 1
+
+    def write_note(self, trace: Trace, *, since: int | None = None, wait: bool = False) -> bool:
+        """写一条不经 start_trace、由调用方自己拿着的 trace（记忆代理的 proxy、proxy_close 与
+        note_event 的单事件行，第十轮体检 Q13），属性里要有 space。返回写了没有。
+
+        在这个空间的读取（reading）里判断与写：与遗忘、删除空间错开。空间刚删掉、现在还是空的时候
+        不写（since 是调用方开始时的 forget_epoch：之后没遗忘过，或者空间里现在有会话才写；
+        None 时只看有没有会话）：不然删除空间清掉全部 trace 之后，一个晚到的事件又留下一行写着
+        这个空间的记录。删过之后用户的话又把空间建起来了的照写（那句话自己的 append trace 也在）。
+
+        wait=False：这个空间正在遗忘时不等、不写（各集成在事件循环里、拿着自己的锁时调用，
+        不能等一次重放）；True：等它做完（记忆代理在请求线程的末尾调用，不拿着别的锁）。本线程
+        已经拿着这个空间的读或独占时照常写（读可以重入，遗忘自己的读直接通过）。
+        不抛出：trace 只是排查用的记录。"""
+        space = trace.attrs.get("space")
+        if self.tracer is None or not isinstance(space, str):
+            return False
+        try:
+            gate = self._gate(space)
+            with gate.shared() if wait else gate.shared_now() as free:
+                if free is False:
+                    return False
+                if since != self.forget_epoch(space) and not self.db.has_sessions(space):
+                    return False
+                trace.finish()
+                write_trace(self.tracer, trace)
+                return True
+        except Exception:
+            logger.debug("trace %s 没写成", trace.name, exc_info=True)
+            return False
+
+    def note_event(
+        self, space_id: str, kind: str, *, since: int | None = None, **data: Any
+    ) -> None:
+        """记一个事件（各集成的失败与丢弃）：在某个 trace 里时记到它上面，否则单独写一行只有这一个
+        事件的 trace（core.trace.note），照 write_note 的规则（since 见那里；这个空间正在遗忘时
+        不写）。data 里不能有提问、回答、记忆 ID 与出错的原文（用 core.trace.error_fields）。"""
+        if current_trace() is not None or self.tracer is None:
+            note(self.tracer, kind, space=space_id, **data)
+            return
+        trace = Trace(kind, space=space_id)
+        trace.add_event(kind, **data)
+        self.write_note(trace, since=since)
 
     def adopt_open(self, space_id: str, keep: Collection[str] = (), *, start: bool = True) -> int:
         """接手之前的进程留下的进行中的会话：进程崩溃（没来得及 close_session）时，它们没有
@@ -1686,43 +1766,65 @@ class MemorySystem:
         report_rebuild_errors：删除做完之后重建或检查转述出错时不抛出，写在报告的 rebuild_error
         里（见 forget），不再往下追转述（与抛出时相同）。删除之前出错（找转述时）照常抛出：什么都
         没删。
+
+        trace：一次调用写一行 forget（找转述是 restated 阶段，每次兜底检查一个 regrown 阶段，
+        每一轮删除一个 forget 阶段），耗时从等巩固锁之前算起；preview_forget 不写 trace。
         """
-        turns, restated, statements = self._forget_plan(space_id, turn_ids, fact_ids, media_ids)
-        try:
-            report = self.forget(
-                space_id,
-                session_ids=list(session_ids),
-                turn_ids=list(dict.fromkeys(turns)),
-                restated_turn_ids=restated,
-                report_rebuild_errors=report_rebuild_errors,
-            )
-            report = replace(report, restated=len(restated))
-            for _ in range(REGROW_ROUNDS if statements and not report.rebuild_error else 0):
-                try:
-                    regrown = self.regrown_facts(space_id, statements)
-                except Exception as exc:
-                    if not report_rebuild_errors:
-                        raise
-                    report = replace(report, rebuild_error=_error_text(exc))
-                    break
-                if not regrown:
-                    break
-                more = [t for f in regrown for t in f.source_turn_ids]  # 同样只删出处那条发言
-                again = self.forget(
-                    space_id, restated_turn_ids=more, report_rebuild_errors=report_rebuild_errors
+        # 一次调用一条 forget 的 trace（第十轮体检 Q12）：找转述与兜底检查的模型调用以前在 trace
+        # 之外（只有账本记着），每一轮 forget 又各写一行。里面的 forget 成了它的一个阶段，属性
+        # 最后照合并的报告写（不然后一轮盖掉前一轮的 sessions）
+        with start_trace("forget", self.tracer, space=space_id) as trace:
+            with span("restated"):
+                turns, restated, statements = self._forget_plan(
+                    space_id, turn_ids, fact_ids, media_ids
                 )
-                report = report.merged(replace(again, regrown=len(regrown)))
-                if report.rebuild_error:
-                    break
-        finally:
-            # 找转述与兜底时为被删的陈述算过查询与文档两种向量，兜底那次还在 forget 清理之后：
-            # 一并删掉（中途失败时也删）。兜底的请求里有被删的陈述，最后一次没有 forget 跟在后面
-            # 替它清理，它的缓存条目（归属 forget）也在这里删
-            purged = llm_purged = 0
-            if statements and isinstance(self.embedder, CachedEmbedder):
-                purged = self.embedder.purge(statements, "query") + self.embedder.purge(statements)
-            if statements and self.llm.cache is not None:
-                llm_purged = self.llm.cache.delete_scope(scope(space_id, "forget"))
+            try:
+                report = self.forget(
+                    space_id,
+                    session_ids=list(session_ids),
+                    turn_ids=list(dict.fromkeys(turns)),
+                    restated_turn_ids=restated,
+                    report_rebuild_errors=report_rebuild_errors,
+                )
+                report = replace(report, restated=len(restated))
+                for _ in range(REGROW_ROUNDS if statements and not report.rebuild_error else 0):
+                    try:
+                        with span("regrown"):
+                            regrown = self.regrown_facts(space_id, statements)
+                    except Exception as exc:
+                        if not report_rebuild_errors:
+                            raise
+                        report = replace(report, rebuild_error=_error_text(exc))
+                        break
+                    if not regrown:
+                        break
+                    more = [t for f in regrown for t in f.source_turn_ids]  # 同样只删出处那条发言
+                    again = self.forget(
+                        space_id,
+                        restated_turn_ids=more,
+                        report_rebuild_errors=report_rebuild_errors,
+                    )
+                    report = report.merged(replace(again, regrown=len(regrown)))
+                    if report.rebuild_error:
+                        break
+            finally:
+                # 找转述与兜底时为被删的陈述算过查询与文档两种向量，兜底那次还在 forget 清理之后：
+                # 一并删掉（中途失败时也删）。兜底的请求里有被删的陈述，最后一次没有 forget 跟在后面
+                # 替它清理，它的缓存条目（归属 forget）也在这里删
+                purged = llm_purged = 0
+                if statements and isinstance(self.embedder, CachedEmbedder):
+                    purged = self.embedder.purge(statements, "query") + self.embedder.purge(
+                        statements
+                    )
+                if statements and self.llm.cache is not None:
+                    llm_purged = self.llm.cache.delete_scope(scope(space_id, "forget"))
+            trace.attrs.update(
+                turns_deleted=report.turns_deleted,
+                sessions=report.sessions_affected,
+                cascaded=report.cascaded,
+                restated=report.restated,
+                regrown=report.regrown,
+            )
         return replace(
             report,
             embed_cache_purged=report.embed_cache_purged + purged,
@@ -2164,6 +2266,20 @@ class MemorySystem:
             trace.attrs.update(answer=answer.answer, citations=answer.citations)
         return answer
 
+    def retrieval_trace(
+        self, space_id: str, question: str, mode: str
+    ) -> AbstractContextManager[object]:
+        """retrieve 自己的那条 trace（见 retrieve）：已经在某个 trace 里时什么也不做，否则开一条
+        retrieve（属性是空间、提问的原文与 mode：遗忘按它们找到这条 trace 与提问的查询向量）。
+
+        把 L0 改走 L1 的调用方（SDK 的 search、context_evidence、recall_listing）在 reading 里
+        用它包住两次 retrieve，一共只写一行（第十轮体检 Q22；以前两次各写一行，提问的原文存了
+        两遍，第二行的 mode 是 l1）。不要在调用方直接 start_trace：在别的 trace 里那样会多出一个
+        带着提问原文的 retrieve 阶段。"""
+        if current_trace() is not None:
+            return nullcontext()
+        return start_trace("retrieve", self.tracer, space=space_id, question=question, mode=mode)
+
     def retrieve(
         self,
         space_id: str,
@@ -2196,9 +2312,11 @@ class MemorySystem:
         不用 candidates、重新检索（R5 之前的做法，结果相同，只是多检索一遍）。
 
         不在 trace 里时（SDK 的 search、记忆代理、各框架集成与 MCP 的 recall）自己记一条
-        retrieve trace：提问常常就是用户的原话，遗忘时按检索记录找到它、清掉它的查询向量（见
-        _remove_traces）。ask、Agent 与评测在自己的 trace 里调用，不另记，trace 与用量统计不变。
-        遗忘等进行中的检索写完 trace（reading）。
+        retrieve trace（retrieval_trace；把 L0 改走 L1 的调用方用它包住两次检索，只写一行）：
+        提问常常就是用户的原话，遗忘时按检索记录找到它、清掉它的查询向量（见
+        _remove_traces）。trace 里是提问的全文，没设 traces_retention_days 时一直留着。ask、Agent
+        与评测在自己的 trace 里调用，不另记，trace 与用量统计不变。遗忘等进行中的检索写完 trace
+        （reading）。
 
         hide_expired：不给出已经过期的记忆（SDK 的 expiration_date，见 expiry.py）。过期的事实、
         对话片段与图片作为 hidden 交给探针与各路检索，在检索里就排除，名额留给别的记忆（第七轮
@@ -2210,11 +2328,7 @@ class MemorySystem:
         画像原样不动，请求逐字节不变。返回的 Recall.expired 是这次算出的过期记忆；同一次 reading
         里带着 candidates 再检索一次时把它作为 expired 传回来，不再算一遍。
         """
-        tracing: AbstractContextManager[object] = (
-            nullcontext()
-            if current_trace() is not None
-            else start_trace("retrieve", self.tracer, space=space_id, question=question, mode=mode)
-        )
+        tracing = self.retrieval_trace(space_id, question, mode)
         if candidates is not None and not self._gate(space_id).held():
             candidates = None  # 在下面的 reading 里查就晚了：那时总是持有读
         with self.reading(space_id), tracing:

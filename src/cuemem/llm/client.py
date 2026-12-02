@@ -15,6 +15,7 @@ from __future__ import annotations
 import email.utils
 import functools
 import json
+import logging
 import math
 import random
 import re
@@ -52,6 +53,8 @@ from cuemem.llm.cache import ResponseCache, request_key
 from cuemem.llm.ledger import Ledger, UsageRecord, chat_cost
 from cuemem.llm.peak import in_peak, peak_end
 from cuemem.llm.types import ChatResult, ToolCall, Usage
+
+logger = logging.getLogger(__name__)
 
 Message = dict[str, Any]
 
@@ -101,6 +104,9 @@ class LLMClient:
         self._notified: set[tuple[str, datetime]] = set()
         self._inflight: dict[str, threading.Event] = {}  # 正在请求中的缓存键（相同请求合并）
         self._bad_json: set[str] = set()  # 上次拿到解析不了的 JSON 的缓存键（见 retry_bad_json）
+        # account 记完一次用量之后通知它（角色、模型别名、模型、用量、是否命中缓存）。默认 None；
+        # 只有开了 /metrics 的服务设它（api/metrics.py），评测与 SDK 不设
+        self.observer: Callable[[str, str, ModelSpec, Usage, bool], None] | None = None
 
     def chat(
         self,
@@ -303,6 +309,25 @@ class LLMClient:
                 delay = _retry_delay(exc, attempt, retry_timeouts=retry_timeouts)
                 if attempt >= retries or delay is None:
                     raise
+                # 重试以前不留痕迹（向量接口记 embedding_retry）：供应商限流时抽取与回答慢上几秒到
+                # 几分钟，trace 与日志里都看不出原因。只记类型与状态码，不记出错的文字
+                status = getattr(exc, "status_code", None)
+                record_event(
+                    "llm_retry",
+                    provider=provider,
+                    attempt=attempt + 1,
+                    status=status,
+                    error=type(exc).__name__,
+                    wait_s=round(delay, 2),
+                )
+                logger.info(
+                    "LLM request to %s failed (%s, status %s); retry %d in %.2fs",
+                    provider,
+                    type(exc).__name__,
+                    status,
+                    attempt + 1,
+                    delay,
+                )
             self._sleep(delay)
             attempt += 1
 
@@ -593,6 +618,11 @@ class LLMClient:
             spent=0.0 if from_cache else round(discounted, 6),
             latency_ms=round(latency_ms, 1),
         )
+        if self.observer is not None:
+            try:
+                self.observer(role, alias, spec, usage, from_cache)
+            except Exception:  # 指标出错不能让已经完成的调用失败
+                logger.warning("LLMClient.observer 出错", exc_info=True)
 
 
 def _json_mode(params: dict[str, Any]) -> bool:

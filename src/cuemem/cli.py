@@ -20,6 +20,7 @@ cuemem serve [--port 7860]            启动 HTTP 接口与演示界面（FastAP
 cuemem demo SCRIPT [--until N]        按演示剧本回放对话并核对回答
 cuemem mcp --space S                  以 MCP Server（stdio）提供 remember / recall / forget
 cuemem proxy [--port 8787]            OpenAI 兼容的记忆代理：改 base_url 即接入（N12）
+cuemem hook profile|recall|capture    Claude Code 的钩子：自动想起、自动记下（要开着 serve）
 cuemem migrate-vectors --to URL       把本地向量库复制到 Qdrant 服务端（N11）
 """
 
@@ -39,11 +40,11 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager, suppress
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Any, NamedTuple, cast, get_args
+from typing import TYPE_CHECKING, Annotated, Any, NamedTuple, NoReturn, cast, get_args
 
 import typer
 from pydantic import ValidationError
@@ -51,6 +52,7 @@ from rich.console import Console
 from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
+from typer.core import TyperGroup
 
 from cuemem.config import (
     Settings,
@@ -68,14 +70,18 @@ from cuemem.errors import (
     CueMemError,
     DatabaseOpenError,
     DatasetChecksumError,
+    StorageLockedError,
 )
 
 # 记忆系统、评测、Agent 与服务在用到它们的命令里才导入：cuemem --help、cuemem mcp 这些命令
 # 不加载 matplotlib、评测与用不到的模块（以前每个命令启动都要 3 秒多）
 if TYPE_CHECKING:
+    from pydantic import ValidationError
+
     from cuemem.agent import Reply
     from cuemem.api.auth import AnyKeys, KeyRing, Keys
     from cuemem.api.service import ChatService
+    from cuemem.client import MemoryClient
     from cuemem.core.models import Answer, Fact
     from cuemem.evals.datasets import EvalSet
     from cuemem.evals.runner import RunSummary
@@ -91,7 +97,9 @@ app = typer.Typer(
 console = Console()
 LOW_DISK = 200 * 2**20  # doctor 在数据目录剩余空间低于它时标黄
 CACHE_WARN = 2**30  # doctor：缓存与 trace 合计超过它、又没设 trace 保留天数时标黄
+TRACE_WARN = 100 * 2**20  # doctor：只是 trace 就超过它、又没设 trace 保留天数时也标黄
 JOB_LINES = 20  # doctor 最多列出这么多条巩固任务的提醒，其余只说还有几条
+BAD_FILE_LINES = 3  # ingest 的文件格式不对时最多列出这么多处
 
 
 def _show_version(value: bool) -> None:
@@ -222,10 +230,11 @@ def _config_problem(exc: Exception) -> str:
 
 
 @contextmanager
-def _open_system() -> Iterator[MemorySystem]:
+def _open_system(locked_hint: str = "") -> Iterator[MemorySystem]:
     """组装 MemorySystem；把 CueMem 的已知错误转成友好的提示。
 
     交互式命令只发少量请求：分时价格的高峰时段照常调用（记录提醒），不像评测那样暂停。
+    locked_hint：数据库正被另一个进程使用时接在说明后面的话（cuemem import 有 --url）。
     """
     from cuemem.memory import MemorySystem
 
@@ -242,6 +251,9 @@ def _open_system() -> Iterator[MemorySystem]:
             console.print(_unopenable(settings, exc))
             raise typer.Exit(1) from exc
         yield system
+    except StorageLockedError as exc:
+        console.print(f"[red]错误：[/red]{exc}{locked_hint}")
+        raise typer.Exit(1) from exc
     except CueMemError as exc:
         console.print(f"[red]错误：[/red]{exc}")
         raise typer.Exit(1) from exc
@@ -356,6 +368,7 @@ def doctor(
     if repair_vectors:
         _repair_vectors(settings)
     _print_config(settings)
+    _print_config_files(settings)
     _print_local_store(settings)
     _print_disk(settings)
     _print_media_journal(settings)
@@ -382,10 +395,24 @@ def ingest(
         bool, typer.Option("--consolidate", help="导入后立即巩固（抽取事实、实体与摘要）")
     ] = False,
 ) -> None:
-    """导入一段多会话对话（可重复执行，不会产生重复数据）。"""
+    """导入一段多会话对话（可重复执行，不会产生重复数据）。
+
+    文件不是 UTF-8、不是这种格式时几行说明、退出码 1（以前是整屏调用栈）；加了 --consolidate 而
+    有会话抽取失败时写出原因、退出码 1（以前不写原因、退出码 0，第十轮体检 Q9）。"""
+    from pydantic import ValidationError
+
     from cuemem.core.models import Conversation
 
-    conversation = Conversation.model_validate_json(path.read_text(encoding="utf-8"))
+    try:
+        text = path.read_text(encoding="utf-8")
+    except UnicodeDecodeError as exc:
+        Console(stderr=True).print(f"[red]错误：{escape(str(path))} 不是 UTF-8 文本[/red]")
+        raise typer.Exit(1) from exc
+    try:
+        conversation = Conversation.model_validate_json(text)
+    except ValidationError as exc:
+        _print_bad_conversation(path, exc)
+        raise typer.Exit(1) from exc
     if space:
         conversation = conversation.model_copy(update={"space_id": space})
     with _open_system() as system:
@@ -395,11 +422,14 @@ def ingest(
             f"新增 {report.turns_added} 条轮次、{report.units_added} 个记忆单元，"
             f"耗时 {report.elapsed_ms:.0f} ms"
         )
+        failed = False
         if consolidate:
-            _print_consolidation(system.consolidate(report.space_id))
+            failed = _print_consolidation(system.consolidate(report.space_id), system.db)
         else:
             console.print("[dim]提示：运行 cuemem consolidate 抽取事实与实体（需要 LLM）。[/dim]")
         _print_usage_rows(system.ledger.summary(run_id=system.ledger.run_id))
+        if failed:
+            raise typer.Exit(1)
 
 
 @app.command("export")
@@ -440,10 +470,35 @@ def export_cmd(
     console.print(f"已导出 {len(data['sessions'])} 个会话、{turns} 条发言到 [bold]{out}[/bold]")
 
 
+IMPORT_SOURCES = ("cuemem", "mem0", "chatgpt", "claude")
+CHAT_SOURCES = {"chatgpt": "ChatGPT", "claude": "Claude"}  # 聊天记录的数据导出（--from）
+IMPORT_BATCH = 200  # mem0 与聊天记录默认每批这么多个会话（--batch）
+# --url 时每个请求里各会话的 JSON 最多这么多字节：限定作用域的令牌的请求体上限是 64 MiB
+IMPORT_PIECE_BYTES = 48 << 20
+EDITED_LINES = 20  # 改写过的对话最多列出这么多个
+LOCKED_IMPORT_HINT = "；或者加 --url http://127.0.0.1:7860 通过正在运行的服务导入"
+SourceIds = dict[str, dict[int, str | None]]
+
+
+class _ImportTarget(NamedTuple):
+    """导入写到哪里：本地的记忆系统，或者 --url 的服务。"""
+
+    load: Callable[[dict[str, Any]], Mapping[str, Any]]  # 写一份导入文件，返回报告
+    stored: Callable[[], SourceIds]  # 目标空间里已有发言的 source_message_id（聊天记录）
+    forget: Callable[[list[str]], None]  # 遗忘这几个会话（--replace-edited）
+    failures: tuple[type[Exception], ...]  # 这几种出错是一行说明
+    max_bytes: int | None  # 一份最多这么多字节
+
+
 @app.command("import")
 def import_cmd(
     path: Annotated[
-        Path, typer.Argument(exists=True, dir_okay=False, help="cuemem export 或 Mem0 导出的文件")
+        Path,
+        typer.Argument(
+            exists=True,
+            help="cuemem export 的文件、Mem0 的导出，或者 ChatGPT / Claude 的数据导出"
+            "（zip、解压出的目录或 conversations.json）",
+        ),
     ],
     space: Annotated[str | None, typer.Option(help="导入到这个空间（默认用文件里的）")] = None,
     consolidate: Annotated[
@@ -452,24 +507,222 @@ def import_cmd(
     source: Annotated[
         str,
         typer.Option(
-            "--from", help="文件的格式：cuemem（cuemem export）或 mem0（Mem0 get_all 的 JSON）"
+            "--from",
+            help="文件的格式：cuemem（cuemem export）、mem0（Mem0 get_all 的 JSON）、"
+            "chatgpt 或 claude（它们的数据导出，要给 --user 或 --agent）",
         ),
     ] = "cuemem",
     user: Annotated[str | None, typer.Option("--user", help="导入到这个用户的空间")] = None,
     agent: Annotated[str | None, typer.Option("--agent", help="导入到这个 Agent 的空间")] = None,
+    url: Annotated[
+        str | None,
+        typer.Option(
+            "--url",
+            envvar="CUEMEM_URL",
+            help="经正在运行的 cuemem serve 导入（例如 http://127.0.0.1:7860），不打开本地的"
+            "数据库；令牌取环境变量 CUEMEM_API_TOKEN",
+        ),
+    ] = None,
+    batch: Annotated[
+        int | None,
+        typer.Option(
+            "--batch",
+            min=0,
+            help="每批最多几个会话，各批各是一个事务：中途出错时前面的已经写入，再运行一次只"
+            "补上没写的。0 是不分批。默认 cuemem 不分批，mem0、chatgpt、claude 每批 200",
+        ),
+    ] = None,
+    since: Annotated[
+        datetime | None,
+        typer.Option(
+            "--since",
+            formats=DATETIME_FORMATS,
+            help="chatgpt、claude：只要这个时间之后更新过的对话",
+        ),
+    ] = None,
+    limit: Annotated[
+        int | None,
+        typer.Option("--limit", min=1, help="chatgpt、claude：只导入前 N 个对话（先试一小部分）"),
+    ] = None,
+    dry_run: Annotated[
+        bool,
+        typer.Option("--dry-run", help="chatgpt、claude：只读文件、报告会导入什么，什么都不写"),
+    ] = False,
+    replace_edited: Annotated[
+        bool,
+        typer.Option(
+            "--replace-edited",
+            help="chatgpt、claude：上次导入之后改写过的对话先遗忘、再重新导入（默认只报告、不动）",
+        ),
+    ] = False,
+    max_file_gb: Annotated[
+        float,
+        typer.Option(
+            "--max-file-gb", min=0.0, help="chatgpt、claude：导出里一个对话文件解压后最多几 GiB"
+        ),
+    ] = 2.0,
 ) -> None:
     """导入 cuemem export 的文件（N12）：写回原始日志，派生记忆由巩固重新生成；可重复执行。
 
     --from mem0 导入 Mem0 的导出（get_all 的结果）：一条记忆一个会话，重复导入什么都不加。不给
-    --user、--agent 时按文件里的 user_id、agent_id 分组，每组导入到各自的空间（各是一个事务）。"""
-    from cuemem.portable import from_mem0, import_space, mem0_groups
-    from cuemem.sdk import space_for
+    --user、--agent 时按文件里的 user_id、agent_id 分组，每组导入到各自的空间。
 
-    if source not in ("cuemem", "mem0"):
-        console.print("[red]--from 只能是 cuemem、mem0[/red]")
+    --from chatgpt、--from claude 导入它们的数据导出：一个对话一个会话，只要用户与助手说的
+    文字（图片、附件、工具调用与思考过程不导入，各有多少会报告）。重复导入什么都不加，对话
+    多了几句时只加新的；改写过的对话见 --replace-edited。先用 --dry-run、--limit 看看规模：
+    每个会话的抽取都要调用 LLM。
+
+    --url 经正在运行的服务导入（cuemem serve 开着时本地的数据库只能由它打开）。"""
+    from cuemem.portable import diverged_sessions, import_space, source_ids, stored_source_ids
+    from cuemem.sdk import space_for, space_owner
+
+    if source not in IMPORT_SOURCES:
+        console.print("[red]--from 只能是 cuemem、mem0、chatgpt、claude[/red]")
+        raise typer.Exit(1)
+    chat = source in CHAT_SOURCES
+    if not chat and (since is not None or limit is not None or dry_run or replace_edited):
+        console.print(
+            "[red]--since、--limit、--dry-run、--replace-edited 只用于 --from chatgpt、claude[/red]"
+        )
         raise typer.Exit(1)
     if space and (user or agent):
         console.print("[red]--space 与 --user、--agent 只给一种[/red]")
+        raise typer.Exit(1)
+    if chat and not (user or agent):
+        console.print(f"[red]--from {source} 用 --user 或 --agent 指定导入到谁的空间[/red]")
+        raise typer.Exit(1)
+    if path.is_dir() and not chat:
+        console.print(
+            f"[red]{escape(str(path))} 是目录：只有 --from chatgpt、claude 认解压出的目录[/red]"
+        )
+        raise typer.Exit(1)
+    try:
+        if user or agent:
+            space = space_for(user, agent)
+        if chat:
+            cap = int(max_file_gb * 2**30)
+            docs = [_chat_document(path, source, user, agent, since, limit, cap)]
+        else:
+            docs = _import_documents(path, source, space, user, agent)
+    except ValueError as exc:
+        console.print(f"[red]{escape(str(exc))}[/red]")
+        raise typer.Exit(1) from exc
+    size = batch if batch is not None else 0 if source == "cuemem" else IMPORT_BATCH
+    if chat:
+        _print_chat_document(docs[0], source)
+
+    if url:
+        try:
+            client = _memory_client(url)
+        except ValueError as exc:
+            console.print(f"[red]--url：{escape(str(exc))}[/red]")
+            raise typer.Exit(1) from exc
+        with client:
+            remote = _ImportTarget(
+                load=lambda piece: client.load(piece, wait=False),
+                stored=lambda: _remote_source_ids(client, user, agent),
+                forget=lambda ids: _remote_forget(client, user, agent, ids),
+                # 服务端的 ValueError、KeyError、TypeError 由客户端原样抛出；等不到回应是
+                # MemoryAPIError（CueMemError）
+                failures=(CueMemError, ValueError, KeyError, TypeError, TimeoutError),
+                max_bytes=IMPORT_PIECE_BYTES,
+            )
+            if dry_run:
+                _print_edited(docs[0], _edited(docs[0], remote), dry_run=True)
+                return
+            console.print(f"[dim]经 {escape(client.base_url)} 导入。[/dim]")
+            if space:  # 服务端按文件里的 space_id 写：MemoryClient.load 没有 space 这个参数
+                docs = [
+                    {**doc, "space_id": space} if isinstance(doc, dict) else doc for doc in docs
+                ]
+            reports = _import_into(remote, docs, size, chat, replace_edited)
+            _print_mem0_notes(source, docs, reports)
+            if not reports:
+                console.print("文件里没有记忆。")
+            elif consolidate:  # 与本地的 --consolidate 相同：没抽取完的退出码 1（第十轮复审）
+                undone = False
+                for target in dict.fromkeys(str(r["space_id"]) for r in reports):
+                    owner = (user, agent) if user or agent else space_owner(target)
+                    undone |= _remote_wait(client, target, owner)
+                if undone:
+                    raise typer.Exit(1)
+            else:
+                console.print(
+                    "[dim]提示：服务端的后台线程会抽取这些会话（需要 LLM）；加 --consolidate "
+                    "等它做完，进度见 GET /api/v1/status。[/dim]"
+                )
+        return
+
+    if dry_run:  # 只读数据库、不拿写的锁：cuemem serve 开着时也能看
+        doc = docs[0]
+        had = _local_source_ids(str(doc["space_id"]), list(source_ids(doc["sessions"])))
+        _print_edited(doc, diverged_sessions(doc, had), dry_run=True)
+        return
+    with _open_system(locked_hint=LOCKED_IMPORT_HINT) as system:
+        target_space = str(docs[0]["space_id"]) if chat else ""
+        local = _ImportTarget(
+            load=lambda piece: import_space(system, piece, space_id=space),
+            stored=lambda: stored_source_ids(
+                system.db, target_space, list(source_ids(docs[0]["sessions"]))
+            ),
+            forget=lambda ids: _local_forget(system, target_space, ids),
+            failures=(CueMemError, ValueError),
+            max_bytes=None,
+        )
+        reports = _import_into(local, docs, size, chat, replace_edited)
+        _print_mem0_notes(source, docs, reports)
+        if not reports:
+            console.print("文件里没有记忆。")
+        elif consolidate:  # 抽取失败的会话同样写出原因，最后退出码 1（第十轮体检 Q9）
+            failed = False
+            for target in dict.fromkeys(str(r["space_id"]) for r in reports):
+                failed |= _print_consolidation(system.consolidate(target), system.db)
+            _print_usage_rows(system.ledger.summary(run_id=system.ledger.run_id))
+            if failed:
+                raise typer.Exit(1)
+        else:
+            console.print(
+                "[dim]提示：运行 cuemem consolidate 重新抽取事实与实体（需要 LLM）。[/dim]"
+            )
+
+
+def _print_mem0_notes(
+    source: str, docs: list[dict[str, Any]], reports: list[dict[str, Any]]
+) -> None:
+    if source != "mem0":
+        return
+    if len(reports) > 1:
+        console.print(
+            f"[dim]{len(reports)} 个空间各自导入（各是一个事务）：中途出错时前面的"
+            "已经写入，再运行一次只补上没写的。[/dim]"
+        )
+    skipped = sum(int(doc["skipped"]) for doc in docs)
+    if skipped:
+        console.print(f"[dim]跳过 {skipped} 条文字为空的记忆。[/dim]")
+
+
+def _memory_client(url: str) -> MemoryClient:
+    """cuemem import --url 用的客户端（测试里换成接在应用上的）；令牌取 CUEMEM_API_TOKEN。"""
+    from cuemem.client import MemoryClient
+
+    return MemoryClient(url)
+
+
+def _import_documents(
+    path: Path, source: str, space: str | None, user: str | None, agent: str | None
+) -> list[dict[str, Any]]:
+    """cuemem、mem0 两种格式要导入的文件：cuemem 是文件本身；mem0 先全部换算、检查完（哪条
+    不合格式都什么都不写），不给 --user、--agent 时每个（user_id，agent_id）一份。认不出的
+    文件一行说明、以 1 退出；换算时的 ValueError 由调用方打印。"""
+    import zipfile
+
+    from cuemem.portable import from_mem0, mem0_groups
+
+    if zipfile.is_zipfile(path):  # 以前说"不是有效的 CueMem 导出文件（被截断了？）"
+        console.print(
+            f"[red]{escape(str(path))} 是 zip：ChatGPT、Claude 的数据导出加上 --from chatgpt 或 "
+            "--from claude（再给 --user U）[/red]"
+        )
         raise typer.Exit(1)
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -477,6 +730,22 @@ def import_cmd(
         what = "Mem0 导出" if source == "mem0" else "CueMem 导出"
         console.print(f"[red]不是有效的 {what}文件（被截断了？）：{escape(str(exc))}[/red]")
         raise typer.Exit(1) from exc
+    first = data[0] if isinstance(data, list) and data else None
+    guess = (
+        None
+        if not isinstance(first, dict)
+        else "chatgpt"
+        if "mapping" in first and "current_node" in first
+        else "claude"
+        if "chat_messages" in first
+        else None
+    )
+    if guess:  # 聊天记录也是列表：先于下面的 Mem0 提示
+        console.print(
+            f"[red]{escape(str(path))} 像是 {CHAT_SOURCES[guess]} 的数据导出：加上 "
+            f"--from {guess} --user U（先用 --dry-run 看看会导入什么）[/red]"
+        )
+        raise typer.Exit(1)
     if source == "cuemem" and (
         isinstance(data, list)
         or (isinstance(data, dict) and "results" in data and "format" not in data)
@@ -486,54 +755,255 @@ def import_cmd(
             "文件：加上 --from mem0（可以再给 --user U）[/red]"
         )
         raise typer.Exit(1)
-    # 要导入的文件：cuemem 是文件本身；mem0 先全部换算、检查完（哪条不合格式都什么都不写），
-    # 不给 --user、--agent 时每个（user_id，agent_id）一份
-    skipped = 0
+    if source == "cuemem":
+        return [data]
+    if user or agent:
+        return [from_mem0(data, user_id=user, agent_id=agent)]
+    if space:
+        console.print("[red]--from mem0 用 --user 或 --agent 指定空间[/red]")
+        raise typer.Exit(1)
+    groups = sorted(mem0_groups(data).items(), key=lambda group: str(group[0]))
+    return [from_mem0(items, user_id=u, agent_id=a) for (u, a), items in groups]
+
+
+def _chat_document(
+    path: Path,
+    source: str,
+    user: str | None,
+    agent: str | None,
+    since: datetime | None,
+    limit: int | None,
+    cap: int,
+) -> dict[str, Any]:
+    """ChatGPT、Claude 的数据导出 → 一份要导入的文件（全部读完、检查完才返回）。"""
+    from cuemem import portable
+
+    if source == "chatgpt":
+        found = portable.chatgpt_conversations(path, max_file_bytes=cap)
+        return portable.from_chatgpt(found, user_id=user, agent_id=agent, since=since, limit=limit)
+    found = portable.claude_conversations(path, max_file_bytes=cap)
+    return portable.from_claude(found, user_id=user, agent_id=agent, since=since, limit=limit)
+
+
+def _print_chat_document(doc: Mapping[str, Any], source: str) -> None:
+    """聊天记录换算之后：多少个对话、多少句、跳过了什么，以及抽取要调用 LLM 的提醒。"""
+    sessions = doc["sessions"]
+    turns = [turn for session in sessions for turn in session["turns"]]
+    console.print(
+        f"{CHAT_SOURCES[source]} 导出：{len(sessions)} 个对话、{len(turns)} 条发言、"
+        f"{sum(len(t['text']) for t in turns)} 个字符 → 记忆空间 "
+        f"[bold]{escape(str(doc['space_id']))}[/bold]"
+    )
+    skipped = doc.get("skipped") or {}
+    if skipped:
+        listed = "、".join(f"{escape(reason)} {count}" for reason, count in skipped.items())
+        console.print(f"[dim]跳过：{listed}（图片、附件、工具调用与思考过程不导入）[/dim]")
+    if sessions:
+        console.print(
+            f"[dim]这 {len(sessions)} 个会话的抽取各要调用 LLM（至少一次），{len(turns)} 条发言"
+            "要向量化；重复导入时已有的不再算。[/dim]"
+        )
+
+
+def _edited(doc: Mapping[str, Any], target: _ImportTarget) -> list[str]:
+    """聊天记录里上次导入之后改写过的对话（会话 ID）；读不到已有的发言时一行说明、以 1 退出。"""
+    from cuemem.portable import diverged_sessions
+
+    if not doc["sessions"]:
+        return []
     try:
-        if user or agent:
-            space = space_for(user, agent)
-        if source == "cuemem":
-            docs = [data]
-        elif user or agent:
-            docs = [from_mem0(data, user_id=user, agent_id=agent)]
-        else:
-            if space:
-                console.print("[red]--from mem0 用 --user 或 --agent 指定空间[/red]")
-                raise typer.Exit(1)
-            groups = sorted(mem0_groups(data).items(), key=lambda group: str(group[0]))
-            docs = [from_mem0(items, user_id=u, agent_id=a) for (u, a), items in groups]
-        if source == "mem0":
-            skipped = sum(int(doc["skipped"]) for doc in docs)
-    except ValueError as exc:
-        console.print(f"[red]{escape(str(exc))}[/red]")
-        raise typer.Exit(1) from exc
-    with _open_system() as system:
-        reports = []
-        for doc in docs:
-            try:
-                report = import_space(system, doc, space_id=space, consolidate=consolidate)
-            except ValueError as exc:
-                console.print(f"[red]{escape(str(exc))}[/red]")
-                raise typer.Exit(1) from exc
-            reports.append(report)
-            console.print(
-                f"记忆空间 [bold]{escape(report['space_id'])}[/bold]：{report['sessions']} 个会话，"
-                f"新增 {report['turns_added']} 条发言、{report['images_added']} 张图片"
-            )
-        if source == "mem0":
-            if len(reports) > 1:
+        return diverged_sessions(doc, target.stored())
+    except target.failures as exc:
+        _import_failed(exc, 1, 1, 0)
+
+
+def _print_edited(doc: Mapping[str, Any], edited: list[str], *, dry_run: bool = False) -> None:
+    if edited:
+        titles = {
+            s["session_id"]: s["turns"][0]["metadata"].get("source_title", "")
+            for s in doc["sessions"]
+        }
+        console.print(
+            f"[yellow]{len(edited)} 个对话在上次导入之后改写过（当前这一支与存下的不同）：[/yellow]"
+        )
+        for session_id in edited[:EDITED_LINES]:
+            console.print(f"  {session_id}  {escape(titles.get(session_id, ''))}")
+        if len(edited) > EDITED_LINES:
+            console.print(f"  …还有 {len(edited) - EDITED_LINES} 个")
+    if dry_run:
+        console.print("[dim]--dry-run：什么都没有写。[/dim]")
+
+
+def _import_into(
+    target: _ImportTarget,
+    docs: list[dict[str, Any]],
+    size: int,
+    chat: bool,
+    replace_edited: bool,
+) -> list[dict[str, Any]]:
+    """把各份文件写进 target，每份一行报告；返回各份的报告（空间、会话数、新增的发言与图片）。
+    size 大于 0 或 target 有字节上限时先按会话切成几批（portable.split_document），各批各写
+    一次；哪一批出错都是一行说明（写明前面几批已经写入）、以 1 退出。"""
+    from cuemem.portable import split_document
+
+    reports: list[dict[str, Any]] = []
+    written = 0  # 已经写入的批数（各份文件合计）
+    for doc in docs:
+        if chat:
+            edited = _edited(doc, target)
+            _print_edited(doc, edited)
+            if edited and replace_edited:
+                try:
+                    target.forget(edited)
+                except target.failures as exc:
+                    _import_failed(exc, 1, 1, written)
                 console.print(
-                    f"[dim]{len(reports)} 个空间各自导入（各是一个事务）：中途出错时前面的"
-                    "已经写入，再运行一次只补上没写的。[/dim]"
+                    f"[dim]已遗忘这 {len(edited)} 个会话、用剩下的日志重建了派生记忆（要调用 "
+                    "LLM，多数命中缓存），下面重新导入。[/dim]"
                 )
-            if skipped:
-                console.print(f"[dim]跳过 {skipped} 条文字为空的记忆。[/dim]")
-        if not reports:
-            console.print("文件里没有记忆。")
-        elif "consolidation" not in reports[-1]:
-            console.print(
-                "[dim]提示：运行 cuemem consolidate 重新抽取事实与实体（需要 LLM）。[/dim]"
-            )
+            elif edited:
+                gone = set(edited)
+                doc = {
+                    **doc,
+                    "sessions": [s for s in doc["sessions"] if s["session_id"] not in gone],
+                }
+                console.print(
+                    "[yellow]这次不导入它们，存下的不动；加 --replace-edited 先遗忘再重新导入"
+                    "。[/yellow]"
+                )
+        pieces: list[dict[str, Any]] = [doc]
+        if size or target.max_bytes is not None:
+            try:
+                pieces = list(
+                    split_document(
+                        doc,
+                        max_sessions=size or None,
+                        max_bytes=target.max_bytes,
+                        oversize_alone=True,
+                    )
+                )
+            except ValueError as exc:
+                _import_failed(exc, 1, 1, written)
+        total: dict[str, Any] = {"sessions": 0, "turns_added": 0, "images_added": 0}
+        total["space_id"] = doc.get("space_id") if isinstance(doc, dict) else None
+        for n, piece in enumerate(pieces, 1):
+            try:
+                report = target.load(piece)
+            except target.failures as exc:
+                _import_failed(exc, n, len(pieces), written)
+            written += 1
+            total["space_id"] = report.get("space_id")
+            for key in ("sessions", "turns_added", "images_added"):
+                total[key] += int(report.get(key) or 0)
+        batches = f"（分 {len(pieces)} 批）" if len(pieces) > 1 else ""
+        console.print(
+            f"记忆空间 [bold]{escape(str(total['space_id']))}[/bold]：{total['sessions']} 个会话，"
+            f"新增 {total['turns_added']} 条发言、{total['images_added']} 张图片{batches}"
+        )
+        reports.append(total)
+    return reports
+
+
+def _import_failed(exc: Exception, n: int, total: int, written: int) -> NoReturn:
+    """导入的一批出错：一行说明（第几批、前面写了几批），以 1 退出。"""
+    text = str(exc.args[0]) if isinstance(exc, KeyError) and exc.args else str(exc)
+    where = f"第 {n} 批（共 {total} 批）导入失败：" if total > 1 else ""
+    kept = (
+        f"。前面 {written} 批已经写入：修好之后再运行一次同样的命令，只补上没写的"
+        if written
+        else ""
+    )
+    head = "" if isinstance(exc, ValueError) else "错误："
+    console.print(f"[red]{head}{where}{escape(text)}{kept}[/red]")
+    raise typer.Exit(1) from exc
+
+
+def _local_source_ids(space: str, session_ids: list[str]) -> SourceIds:
+    """--dry-run：本地数据库里这些会话已有的发言（只读；还没有数据库时是空的，也不新建）。"""
+    from cuemem.portable import stored_source_ids
+
+    if not _settings().paths.db.is_file():
+        return {}
+    with _open_db_only() as db:
+        return stored_source_ids(db, space, session_ids)
+
+
+def _local_forget(system: MemorySystem, space: str, session_ids: list[str]) -> None:
+    system.forget_memories(space, session_ids=session_ids)
+
+
+def _remote_source_ids(client: MemoryClient, user: str | None, agent: str | None) -> SourceIds:
+    """--url：下载目标空间的日志（不带派生记忆的导出），取已有发言的 source_message_id；还没有
+    这个空间时是空的。"""
+    from cuemem.portable import source_ids
+
+    try:
+        exported = client.export(user_id=user, agent_id=agent, derived=False)
+    except KeyError:
+        return {}
+    return source_ids(exported.get("sessions") if isinstance(exported, dict) else None)
+
+
+def _remote_forget(
+    client: MemoryClient, user: str | None, agent: str | None, session_ids: list[str]
+) -> None:
+    for session_id in session_ids:  # 每个各重建一次这个空间的派生记忆
+        client.delete_all(user_id=user, agent_id=agent, run_id=session_id)
+
+
+def _remote_wait(
+    client: MemoryClient, space: str, owner: tuple[str | None, str | None] | None
+) -> bool:
+    """--url --consolidate：等服务端的后台线程把这个空间登记的抽取做完。每个请求最多等到客户端
+    的读超时之前（MemoryClient.wait），没做完就看一眼进度再等；两次之间没有进展时不再等。
+
+    返回这个空间是不是没抽取完：有会话抽取失败、服务端没有后台线程而会话还排着、等到没有进展
+    而不再等（调用方最后退出码 1，与本地的 --consolidate 抽取失败时相同；以前这几种都是 0）。
+    等不了的空间（owner 是 None）不算。"""
+    if owner is None:  # 空间不是 user_id、agent_id 得来的：/api/v1/wait 指不到它
+        console.print(
+            f"[dim]{escape(space)}：服务端的后台线程在抽取，进度见 GET /api/v1/status。[/dim]"
+        )
+        return False
+    user, agent = owner
+    console.print(
+        f"[dim]等服务端抽取 {escape(space)}（Ctrl-C 只是不再等，抽取在服务端继续）…[/dim]"
+    )
+    left: int | None = None
+    try:
+        while True:
+            try:
+                client.wait(user_id=user, agent_id=agent)
+                break
+            except TimeoutError:
+                pending = int(client.status(user_id=user, agent_id=agent).get("pending") or 0)
+                if left is not None and pending >= left:
+                    console.print(
+                        f"[yellow]{escape(space)}：还有 {pending} 个会话没抽取完、这段时间没有"
+                        "进展，不再等；进度见 GET /api/v1/status。[/yellow]"
+                    )
+                    return True
+                left = pending
+                console.print(f"[dim]还有 {pending} 个会话…[/dim]")
+        status = client.status(user_id=user, agent_id=agent)
+    except (CueMemError, ValueError, KeyError, TypeError) as exc:
+        console.print(f"[red]错误：等抽取时出错（发言已经写入）：{escape(str(exc))}[/red]")
+        raise typer.Exit(1) from exc
+    failed, pending = status.get("failed") or [], int(status.get("pending") or 0)
+    if failed:
+        console.print(
+            f"[yellow]{escape(space)}：{len(failed)} 个会话抽取失败（原因见 GET /api/v1/status）"
+            "。[/yellow]"
+        )
+    elif pending and not status.get("background"):
+        console.print(
+            f"[yellow]{escape(space)}：服务端没有后台线程，{pending} 个会话还没抽取；调用 "
+            "POST /api/v1/consolidate。[/yellow]"
+        )
+    else:
+        console.print(f"{escape(space)}：抽取完成。")
+        return False
+    return True
 
 
 @app.command("consolidate")
@@ -543,10 +1013,14 @@ def consolidate_cmd(
         bool, typer.Option("--rebuild", help="清空派生记忆后从原始日志全部重放（命中缓存）")
     ] = False,
 ) -> None:
-    """巩固：把原始对话整理成带有效期的事实、实体、会话摘要与核心记忆（幂等，可重复执行）。"""
+    """巩固：把原始对话整理成带有效期的事实、实体、会话摘要与核心记忆（幂等，可重复执行）。
+
+    有会话抽取失败时写出原因，退出码 1（第十轮体检 Q9）。"""
     with _open_system() as system:
-        _print_consolidation(system.consolidate(space, rebuild=rebuild))
+        failed = _print_consolidation(system.consolidate(space, rebuild=rebuild), system.db)
         _print_usage_rows(system.ledger.summary(run_id=system.ledger.run_id))
+        if failed:
+            raise typer.Exit(1)
 
 
 @app.command()
@@ -795,6 +1269,13 @@ def spaces() -> None:
 def usage(
     today: Annotated[bool, typer.Option("--today", help="只统计今天")] = False,
     run: Annotated[str | None, typer.Option(help="只统计某次运行（run_id）")] = None,
+    by_key: Annotated[
+        bool,
+        typer.Option(
+            "--by-key",
+            help="写了 max_daily_tokens 的令牌今天经记忆代理用的 token 数（每日预算按它算）",
+        ),
+    ] = False,
 ) -> None:
     """汇总模型调用量与成本。"""
     from cuemem.llm.ledger import Ledger
@@ -807,6 +1288,22 @@ def usage(
     except DatabaseOpenError as exc:
         console.print(f"[red]错误：[/red]{escape(str(exc))}")
         raise typer.Exit(1) from exc
+    if by_key:
+        day = datetime.now().date()
+        spent = ledger.key_usage(day.isoformat())
+        ledger.close()
+        if not spent:
+            console.print(f"今天（{day}）没有按令牌记的用量（只记写了 max_daily_tokens 的令牌）。")
+            return
+        table = Table(title=f"{day}：记忆代理按令牌的用量")
+        for column in ("令牌", "token（输入加输出）", "补全次数", "其中没计量"):
+            table.add_column(column)
+        for row in spent:
+            table.add_row(
+                escape(row["key"]), str(row["tokens"]), str(row["calls"]), str(row["unmetered"])
+            )
+        console.print(table)
+        return
     since = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0) if today else None
     rows = ledger.summary(run_id=run, since=since)
     ledger.close()
@@ -1102,6 +1599,11 @@ def _gradio_temp_dir(ui: bool) -> Iterator[None]:
         shutil.rmtree(directory, ignore_errors=True)
 
 
+METRICS_HELP = (
+    "提供 GET /metrics（Prometheus 文本格式的运行指标，只给管理令牌）；也可以设环境变量 "
+    "CUEMEM_METRICS=1"
+)
+METRICS_NOTE = "指标：{url}（Prometheus 文本格式；配了访问令牌时只给管理令牌）"
 LOG_LEVEL_ENV = "CUEMEM_LOG_LEVEL"
 LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
 LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
@@ -1117,7 +1619,11 @@ def _configure_logging() -> None:
     有处理器时那次调用什么也不做。以前装了 MCP（serve 默认）时日志是 Rich 的框，非终端里按 80 列
     折行（grep 找不到整句），一次出错几百行；--no-mcp 时 root 没有处理器，警告走 Python 的
     lastResort，没有时间、级别与 logger 名字。不用 force=True：不拆掉别人（pytest 的 caplog、
-    嵌入 CueMem 的应用）已经装上的处理器；SDK 与库的导入路径不碰日志设置。"""
+    嵌入 CueMem 的应用）已经装上的处理器；SDK 与库的导入路径不碰日志设置。
+
+    uvicorn 的启动信息与访问日志也走这里（第十轮体检 Q9）：两处 uvicorn.run 都给
+    log_config=None，它就不装自己的处理器，记录传到 root。以前访问日志是 uvicorn 自己的格式、
+    写在 stdout，没有时间。"""
     raw = os.environ.get(LOG_LEVEL_ENV, "").strip()
     level = logging.WARNING
     if raw:
@@ -1183,6 +1689,7 @@ def serve(
     access_log: Annotated[
         bool, typer.Option("--access-log/--no-access-log", help="每个请求记一行访问日志")
     ] = False,
+    metrics: Annotated[bool, typer.Option("--metrics", help=METRICS_HELP)] = False,
 ) -> None:
     """启动 HTTP 接口（/api，文档在 /docs）、记忆代理（/v1）、MCP（/mcp）与演示界面（Gradio，
     根路径）。
@@ -1197,6 +1704,7 @@ def serve(
     from cuemem.api.app import create_app
     from cuemem.api.auth import KeyRing, Keys
     from cuemem.api.limits import MAX_BODY_BYTES, MAX_IMPORT_BYTES, body_limits, concurrency_limit
+    from cuemem.api.metrics import metrics_enabled
     from cuemem.api.proxy import MemoryProxy
     from cuemem.api.service import open_session_limit
 
@@ -1215,7 +1723,8 @@ def serve(
     limits = MAX_BODY_BYTES, MAX_IMPORT_BYTES
 
     def check() -> None:  # 加载配置时已读入 .env；建服务之前检查，被拒绝时不接着做上次的抽取
-        nonlocal keys, limits
+        nonlocal keys, limits, metrics
+        metrics = metrics_enabled(metrics)  # CUEMEM_METRICS；写错时退出码 1
         keys = _access_keys(not _weak_refused(host, insecure_no_auth, insecure_weak_token))
         limits = body_limits()  # CUEMEM_MAX_BODY_BYTES、CUEMEM_MAX_IMPORT_BYTES；写错时退出码 1
         concurrency_limit()  # CUEMEM_MAX_CONCURRENT_PER_KEY（建应用时再读一次）
@@ -1241,6 +1750,7 @@ def serve(
                 max_body_bytes=limits[0],
                 max_import_bytes=limits[1],
                 mcp=not no_mcp,
+                metrics=metrics,
             )
             where = f"界面：[bold]http://{host}:{port}/[/bold] · " if ui else ""
             console.print(
@@ -1253,6 +1763,8 @@ def serve(
                     "（请求头 X-CueMem-User 选用户，不是 ASCII 的写成 utf-8''<百分号编码>；"
                     "令牌同 /api；--no-mcp 关掉）"
                 )
+            if metrics:
+                console.print(METRICS_NOTE.format(url=f"http://{host}:{port}/metrics"))
             if keys.enabled:
                 console.print(
                     f"已启用访问令牌：{_keys_note(keys)}。接口要带 Bearer 令牌，界面要先登录"
@@ -1272,6 +1784,7 @@ def serve(
                     port=port,
                     # 访问日志是 INFO：要它时 uvicorn 的启动信息也一起出来
                     log_level="info" if access_log else "warning",
+                    log_config=None,  # 不装 uvicorn 自己的处理器，见 _configure_logging
                     access_log=access_log,
                     timeout_graceful_shutdown=GRACEFUL_SHUTDOWN_S,
                 )
@@ -1302,12 +1815,14 @@ def proxy(
     access_log: Annotated[
         bool, typer.Option("--access-log/--no-access-log", help="每个请求记一行访问日志")
     ] = True,
+    metrics: Annotated[bool, typer.Option("--metrics", help=METRICS_HELP)] = False,
 ) -> None:
     """OpenAI 兼容的记忆代理（N12）：把应用的 base_url 换成 http://HOST:PORT/v1 就有了长期记忆。"""
     _configure_logging()
     import uvicorn
 
     from cuemem.api.limits import body_limits, concurrency_limit, open_session_limit
+    from cuemem.api.metrics import metrics_enabled
     from cuemem.api.proxy import MemoryProxy, create_proxy_app
     from cuemem.memory import MemorySystem
 
@@ -1322,6 +1837,7 @@ def proxy(
         max_body_bytes, _ = body_limits()  # CUEMEM_MAX_BODY_BYTES（代理没有导入接口）
         concurrency_limit()  # CUEMEM_MAX_CONCURRENT_PER_KEY（建应用时再读一次）
         open_session_limit()  # CUEMEM_MAX_OPEN_SESSIONS（建代理时再读一次）
+        metrics = metrics_enabled(metrics)  # CUEMEM_METRICS
     except CueMemError as exc:
         console.print(f"[red]错误：[/red]{escape(str(exc))}")
         raise typer.Exit(1) from exc
@@ -1356,6 +1872,8 @@ def proxy(
         elif not _is_loopback(host) or _exposed_names():  # 加了 --insecure-no-auth
             _no_auth_warning(host, "用你的上游 Key、读写记忆")
             _no_auth_hosts_note(hosts)
+        if metrics:
+            console.print(METRICS_NOTE.format(url=f"http://{host}:{port}/metrics"))
         for line in _loose_modes():
             console.print(line)
         app_ = create_proxy_app(
@@ -1365,12 +1883,16 @@ def proxy(
             origin_hosts=hosts.origins,
             allow_ip_hosts=hosts.ip_literals,
             max_body_bytes=max_body_bytes,
+            metrics=metrics,
         )
         with _sigterm_runs_cleanup():
             uvicorn.run(
                 app_,
                 host=host,
                 port=port,
+                # root 默认是 WARNING：不给级别时访问日志（INFO）出不来
+                log_level="info" if access_log else "warning",
+                log_config=None,  # 不装 uvicorn 自己的处理器，见 _configure_logging
                 access_log=access_log,
                 timeout_graceful_shutdown=GRACEFUL_SHUTDOWN_S,
             )
@@ -1482,6 +2004,14 @@ def keys_add(
             help="最多这么多个记忆空间：要建新空间的写入 429，已有的照常；不给时不限",
         ),
     ] = None,
+    max_daily_tokens: Annotated[
+        int | None,
+        typer.Option(
+            min=1,
+            help="记忆代理一天（服务器本地的一天）转发的补全最多用这么多 token（输入加输出），"
+            "用完之后 429；不给时不限",
+        ),
+    ] = None,
     file: Annotated[Path | None, typer.Option("--file", help=KEYS_FILE_HELP)] = None,
 ) -> None:
     """生成一个限定作用域的令牌，把它的 sha256 加进令牌文件（注释与写法留着，文件改成 0600）。
@@ -1527,6 +2057,7 @@ def keys_add(
             max_output_tokens=max_output_tokens,
             max_concurrent=max_concurrent,
             max_spaces=max_spaces,
+            max_daily_tokens=max_daily_tokens,
             indent=indent,
         )
 
@@ -1605,7 +2136,9 @@ def keys_list(
         return
     table = Table(title=f"{escape(where)}：{len(keys.names)} 个令牌")
     columns = ("名字", "作用域", "每分钟写", "同时处理", "空间上限", "模型", "max_output_tokens")
-    for column in columns:
+    # 每日 token（max_daily_tokens）这一列只在有令牌写了它时才有：窄的终端里别的列不被挤短
+    budgets = any(p.max_daily_tokens is not None for _, p in keys.scoped)
+    for column in (*columns, "每日 token") if budgets else columns:
         table.add_column(column)
     for _, p in keys.scoped:
         table.add_row(
@@ -1616,6 +2149,7 @@ def keys_list(
             str(p.max_spaces or "—"),
             escape(", ".join(p.models)) if p.models is not None else "—",
             str(p.max_output_tokens or "—"),
+            *([str(p.max_daily_tokens or "—")] if budgets else []),
         )
     console.print(table)
 
@@ -1665,6 +2199,154 @@ def keys_revoke(
             f"[yellow]注意：[/yellow]这是最后一个令牌，又没有设置 {TOKEN_ENV}：运行中的服务不会因此"
             "关掉鉴权，仍认原来的令牌（包括这一个），要停掉服务（或加一个令牌）"
         )
+
+
+class _FailOpenGroup(TyperGroup):
+    """cuemem hook 的命令组：写错的选项、不认识的子命令也是退出码 0、标准输出为空（原因在标准
+    错误写一行）。命令行解析出错的退出码是 2，而 Claude Code 把钩子的退出码 2 当作“拦下”：
+    UserPromptSubmit 上用户的每句话都发不出去，Stop 上助手停不下来。钩子只放行、不拦截
+    （见 cuemem/hooks.py），settings.json 里的一个错字不该让编码助手用不了。--help 照常。"""
+
+    def parse_args(self, ctx: Any, args: list[str]) -> list[str]:
+        try:
+            return super().parse_args(ctx, args)
+        except typer.Exit:
+            raise
+        except Exception as exc:
+            self._give_up(exc)
+
+    def invoke(self, ctx: Any) -> Any:
+        try:
+            return super().invoke(ctx)
+        except typer.Exit:
+            raise
+        except Exception as exc:
+            self._give_up(exc)
+
+    @staticmethod
+    def _give_up(exc: Exception) -> NoReturn:
+        message = getattr(exc, "format_message", None)
+        text = message() if callable(message) else str(exc)
+        typer.echo(f"cuemem hook：{text or type(exc).__name__}（钩子不拦截，退出码 0）", err=True)
+        raise typer.Exit(0)
+
+
+hook_app = typer.Typer(
+    cls=_FailOpenGroup,
+    help="Claude Code 的钩子：每句话之前自动想起、把对话记下。从标准输入读事件（JSON），经 "
+    "MemoryClient 调用正在运行的 cuemem serve；任何出错都是退出码 0、不输出，不妨碍编码助手。"
+    "配置见 examples/claude-code-hooks.json",
+)
+app.add_typer(hook_app, name="hook")
+HookUser = Annotated[
+    str | None,
+    typer.Option("--user", envvar="CUEMEM_HOOK_USER", help="记忆属于哪个用户（user_id），必填"),
+]
+HookAgent = Annotated[
+    str | None,
+    typer.Option("--agent", envvar="CUEMEM_HOOK_AGENT", help="可选的 agent_id（例如按项目分开）"),
+]
+HookUrl = Annotated[
+    str | None,
+    typer.Option(
+        "--url",
+        envvar="CUEMEM_URL",
+        help="cuemem serve 的地址，默认 http://127.0.0.1:7860；令牌取环境变量 CUEMEM_API_TOKEN",
+    ),
+]
+HookTimeout = Annotated[
+    float, typer.Option("--timeout", help="整个钩子最多用几秒，要比钩子配置里的 timeout 短")
+]
+HookDebug = Annotated[
+    bool, typer.Option("--debug", help="出错时在标准错误写一行原因（不含令牌）；退出码仍是 0")
+]
+HookTurnChars = Annotated[
+    int, typer.Option("--max-turn-chars", help="写进记忆的一句话最多这么多字符，超出的截掉")
+]
+
+
+@hook_app.command("profile")
+def hook_profile(
+    user: HookUser = None,
+    agent: HookAgent = None,
+    url: HookUrl = None,
+    timeout: HookTimeout = 8.0,
+    debug: HookDebug = False,
+) -> None:
+    """SessionStart 钩子：把用户画像放进上下文（<memory> 块，最多 4,000 个字符）。"""
+    from cuemem import hooks
+
+    hooks.profile(hooks.HookOptions(user, agent, url, timeout, debug))
+
+
+@hook_app.command("recall")
+def hook_recall(
+    user: HookUser = None,
+    agent: HookAgent = None,
+    url: HookUrl = None,
+    timeout: HookTimeout = 8.0,
+    debug: HookDebug = False,
+    capture: Annotated[
+        bool, typer.Option("--capture", help="想起之后把用户这句话写进记忆（这个会话的 run）")
+    ] = False,
+    max_chars: Annotated[
+        int,
+        typer.Option(
+            "--max-chars", help="证据块最多这么多字符（1000 到 9999；Claude Code 的上限是 10,000）"
+        ),
+    ] = 8000,
+    mode: Annotated[str, typer.Option("--mode", help="auto（控制器选档）| l0 | l1 | l2")] = "auto",
+    min_level: Annotated[
+        str,
+        typer.Option(
+            "--min-level", help="l0：控制器认为不用回忆的话只给画像；l1：每句话都至少查一次"
+        ),
+    ] = "l0",
+    max_turn_chars: HookTurnChars = 8000,
+) -> None:
+    """UserPromptSubmit 钩子：按用户这句话想起一次，把 <memory> 证据块放进上下文。
+
+    本次会话自己的话不给（它们已经在上下文里）；空的话与 "/" 开头的命令跳过。"""
+    from cuemem import hooks
+
+    hooks.recall(
+        hooks.HookOptions(user, agent, url, timeout, debug),
+        capture=capture,
+        max_chars=max_chars,
+        mode=mode,
+        min_level=min_level,
+        max_turn_chars=max_turn_chars,
+    )
+
+
+@hook_app.command("capture")
+def hook_capture(
+    user: HookUser = None,
+    agent: HookAgent = None,
+    url: HookUrl = None,
+    timeout: HookTimeout = 8.0,
+    debug: HookDebug = False,
+    end: Annotated[
+        bool, typer.Option("--end", help="SessionEnd 时结束这个会话的 run，整段交给抽取")
+    ] = False,
+    assistant: Annotated[
+        bool,
+        typer.Option(
+            "--assistant/--no-assistant",
+            help="Stop 时把助手的最后一段回答写进记忆（回答里可能有仓库里的代码与密钥）",
+        ),
+    ] = True,
+    max_turn_chars: HookTurnChars = 8000,
+) -> None:
+    """Stop 与 SessionEnd 钩子：记下助手的回答；--end 时在会话结束时交给抽取。从不输出。"""
+    from cuemem import hooks
+
+    hooks.capture(
+        hooks.HookOptions(user, agent, url, timeout, debug),
+        end=end,
+        assistant=assistant,
+        max_turn_chars=max_turn_chars,
+    )
 
 
 @app.command()
@@ -1859,9 +2541,28 @@ def mcp_cmd(
     except CueMemError as exc:
         Console(stderr=True).print(f"[red]错误：[/red]{escape(str(exc))}")
         raise typer.Exit(1) from exc
+    # 与 serve、proxy 同一个清理线程（第十轮体检 Q12）：stdio 的 MCP 独占数据目录，旁边不会有
+    # serve 替它做；以前设了 CUEMEM_TRACES_RETENTION_DAYS / CUEMEM_EXPIRED_RETENTION_DAYS 也
+    # 一直不删。在线程里做，不耽误 MCP 的 initialize；日志在 stderr
+    from cuemem.api.app import SWEEP_INTERVAL_S, _sweep, _sweep_jobs
+
+    jobs = _sweep_jobs(service.system)
+    stop = threading.Event()
+    sweeper: threading.Thread | None = None
+    if jobs:
+        sweeper = threading.Thread(
+            target=_sweep,
+            args=(stop, SWEEP_INTERVAL_S, *jobs),
+            name="cuemem-mcp-sweep",
+            daemon=True,
+        )
+        sweeper.start()
     try:
         build_server(service, space).run("stdio")
     finally:
+        stop.set()
+        if sweeper is not None:
+            sweeper.join(timeout=5)
         service.close()
 
 
@@ -2485,6 +3186,60 @@ def _peak_status(settings: Settings) -> list[str]:
     return lines
 
 
+def _fallback_line(settings: Settings) -> str:
+    """doctor 里兜底模型（consolidation.fallback_model）的那一行。
+
+    used_providers() 不算它的供应商：供应商表里写着（未使用）、configure 也不问它的 Key，可是
+    一次超时或内容审核误拒就会换到它，所以缺 Key 时在这里标黄。"""
+    alias = settings.consolidation.fallback_model
+    if alias is None:
+        return "兜底模型：无"
+    spec = settings.models.get(alias)
+    if spec is None:
+        return f"[yellow]兜底模型：{escape(alias)}（不在 models 里）[/yellow]"
+    line = f"兜底模型：{escape(alias)}（{escape(spec.provider)}）"
+    provider = settings.providers[spec.provider]
+    if provider.api_key_env is not None and not provider.api_key():
+        return (
+            f"[yellow]{line}，未设置 {escape(provider.api_key_env)}；"
+            "不用兜底时设 consolidation.fallback_model: null[/yellow]"
+        )
+    return line
+
+
+def _print_config_files(settings: Settings) -> None:
+    """自己写的配置文件（CUEMEM_CONFIG 与预设的路径）里配置模型不认识的键：每个一行提醒。
+
+    YAML 文件里写错的键被悄悄丢掉（加载保持宽松），用的仍是默认值；这里只提醒，不改退出码。
+    随包发布的默认配置与预设不查。读不出、解析不了的文件 load_settings 已经报过错。"""
+    import yaml
+
+    from cuemem.config import DEFAULT_CONFIG, PRESETS_DIR, preset_path, unknown_keys
+
+    files: list[Path] = []
+    if config := os.environ.get("CUEMEM_CONFIG"):
+        files.append(Path(config).resolve())
+    if preset := os.environ.get("CUEMEM_PRESET"):
+        with suppress(ValueError):
+            files.append(preset_path(preset))
+    for path in dict.fromkeys(files):
+        if path == DEFAULT_CONFIG or path.parent == PRESETS_DIR:
+            continue
+        try:
+            data = yaml.safe_load(path.read_text("utf-8")) or {}
+        except (OSError, UnicodeDecodeError, yaml.YAMLError):
+            continue
+        if not isinstance(data, Mapping):
+            continue
+        for dotted, near in unknown_keys(data):
+            hint = f"（是不是 {escape(near)}？）" if near else ""
+            console.print(
+                f"[yellow]配置文件 {escape(str(path))} 里有不认识的键 {escape(dotted)}{hint}，"
+                "已忽略[/yellow]",
+                highlight=False,
+            )
+
+
 def _print_config(settings: Settings) -> None:
     providers = Table(title="供应商")
     for column in ("名称", "Base URL", "Key 环境变量", "状态"):
@@ -2518,6 +3273,16 @@ def _print_config(settings: Settings) -> None:
         f"sparse={'开' if emb.sparse and emb.backend == 'dashscope' else '关'}"
     )
     console.print(f"向量：{detail}")
+    # 图片向量、重排与兜底模型不在上面两张表里：自己写的预设没关掉它们时，用的仍是默认供应商
+    image = settings.multimodal_embedding
+    image_detail = {"none": "关", "hash": "离线哈希向量"}.get(
+        image.backend, f"{image.model}（{image.provider}）"
+    )
+    console.print(f"图片向量：{escape(image_detail)}", highlight=False)
+    rerank = settings.rerank
+    rerank_detail = "关" if rerank.provider is None else f"{rerank.model}（{rerank.provider}）"
+    console.print(f"重排：{escape(rerank_detail)}", highlight=False)
+    console.print(_fallback_line(settings), highlight=False)
     vector_store = f"本地模式 {settings.paths.qdrant}"
     if settings.vector_store.url:
         has_key = settings.vector_store.api_key is not None
@@ -2764,24 +3529,41 @@ def _print_jobs(settings: Settings) -> None:
 
 
 def _print_cache_sizes(settings: Settings) -> None:
-    """LLM 缓存、向量缓存（各连同 -wal）与 trace 目录占了多少空间（第八轮体检）。trace 每个不同
-    的提问约 6-7 KB、一直留着：没设 CUEMEM_TRACES_RETENTION_DAYS 且合计超过 CACHE_WARN 时标黄。"""
+    """LLM 缓存、向量缓存（各连同 -wal）与 trace 目录占了多少空间，trace 最早是哪一天的
+    （第八轮体检；第十轮体检 Q22）。缓存里每个不同的提问约 6-7 KB；trace 每次不在别的 trace 里的
+    检索写一行、里面是提问的全文（记忆代理后面，trace 目录大约跟着用户消息的总量长），一直留着：
+    没设 CUEMEM_TRACES_RETENTION_DAYS，且合计超过 CACHE_WARN 或只是 trace 就超过 TRACE_WARN 时
+    标黄。"""
     paths = settings.paths
     files = [paths.llm_cache, paths.embed_cache]
     files += [path.with_name(path.name + "-wal") for path in files]
     caches = sum(_file_size(path) for path in files)
     traces = _tree_size(paths.traces)
+    oldest = _oldest_trace_day(paths.traces)
+    since = f"，最早 {oldest}" if oldest else ""
     line = (
         f"缓存 {caches / 2**20:,.0f} MB（{escape(str(paths.llm_cache.parent))}），"
-        f"trace {traces / 2**20:,.0f} MB（{escape(str(paths.traces))}）"
+        f"trace {traces / 2**20:,.0f} MB（{escape(str(paths.traces))}{since}）"
     )
-    if settings.traces_retention_days is None and caches + traces > CACHE_WARN:
+    large = caches + traces > CACHE_WARN or traces > TRACE_WARN
+    if settings.traces_retention_days is None and large:
         console.print(
             f"[yellow]{line}[/yellow]：trace 一直留着，设环境变量 "
             "[bold]CUEMEM_TRACES_RETENTION_DAYS[/bold]（天数）定期清掉旧的"
         )
     else:
         console.print(line)
+
+
+def _oldest_trace_day(root: Path) -> str | None:
+    """trace 目录里最早一天的文件的日期（文件名是 YYYYMMDD.jsonl），写成 YYYY-MM-DD；没有时
+    None。"""
+    try:
+        stems = [path.stem for path in root.glob("*.jsonl")]
+    except OSError:
+        return None
+    days = sorted(stem for stem in stems if len(stem) == 8 and stem.isdigit())
+    return f"{days[0][:4]}-{days[0][4:6]}-{days[0][6:]}" if days else None
 
 
 def _file_size(path: Path) -> int:
@@ -2946,21 +3728,66 @@ def _print_forget_plan(plan: dict[str, Any]) -> None:
     console.print("[dim]重建后还会再查一遍有没有从别处长出来的同样信息，预演里没有这一步。[/dim]")
 
 
-def _print_consolidation(report: ConsolidationReport) -> None:
-    if report.sessions == 0 and not report.failed:
+def _print_bad_conversation(path: Path, exc: ValidationError) -> None:
+    """cuemem ingest 的文件不是对话格式：几行说明写到 stderr（第十轮体检 Q9；以前是三十多行
+    调用栈）。只写字段的位置与校验信息，不回显文件里的值。"""
+    err = Console(stderr=True)
+    err.print(f"[red]错误：{escape(str(path))} 不是有效的对话文件（{exc.error_count()} 处）[/red]")
+    errors = exc.errors(include_url=False, include_input=False, include_context=False)
+    for error in errors[:BAD_FILE_LINES]:
+        where = ".".join(map(str, error["loc"])) or "(根)"
+        err.print(escape(f"  {where}: {error['msg']}"))
+    err.print(
+        "格式见 examples/toy_conversation.en.json；Mem0 的导出用 cuemem import --from mem0，"
+        "CueMem 的导出用 cuemem import"
+    )
+
+
+def _print_extraction_problems(
+    db: MemoryDB, space_id: str, failed: list[str], skipped: list[str]
+) -> bool:
+    """巩固里抽取失败与被内容审核跳过的会话；有失败的返回 True（调用方以退出码 1 结束）。
+
+    失败的原因取任务表里记下的那条（cuemem doctor 也列它）：只要第一行、最多 200 个字符，后面的
+    行可能引用模型输出里的用户原文。以前只列会话 ID、说"下次运行会重试"，没配 Key 时重跑多少遍
+    都一样失败，退出码还是 0（第十轮体检 Q9）。"""
+    if skipped:
+        console.print(
+            f"[yellow]{len(skipped)} 个会话被内容审核拒绝，已跳过：[/yellow]"
+            f"{escape(', '.join(skipped[:5]))}"
+        )
+    if not failed:
+        return False
+    wanted = set(failed)
+    errors = (
+        str(job["error"] or "")
+        for job in db.get_jobs(space_id, status="failed")
+        if job["session_id"] in wanted
+    )
+    first = (next(errors, "").splitlines() or [""])[0][:200]
+    reason = f"（{escape(first)}）" if first else ""
+    console.print(
+        f"[yellow]{len(failed)} 个会话抽取失败[/yellow]{reason}：{escape(', '.join(failed[:5]))}"
+    )
+    console.print(
+        f"查明原因后重新运行 {escape(cli_command(f'consolidate --space {space_id}'))}；"
+        f"{escape(cli_command('doctor'))} 列出每个空间的失败原因"
+    )
+    return True
+
+
+def _print_consolidation(report: ConsolidationReport, db: MemoryDB) -> bool:
+    """写出巩固的结果；有会话抽取失败时返回 True。"""
+    if report.sessions == 0 and not report.failed and not report.skipped:
         console.print("没有待巩固的会话（任务都已完成）。")
-        return
+        return False
     console.print(
         f"巩固 {report.sessions} 个会话：抽取事实 {report.facts_extracted} 条 → "
         f"新增 {report.added} · 取代 {report.superseded} · 合并 {report.merged} · "
         f"重放 {report.noop}；新建实体 {report.entities_created} 个；"
         f"LLM 调用 {report.llm_calls} 次；耗时 {report.elapsed_ms / 1000:.1f} 秒"
     )
-    if report.failed:
-        console.print(
-            f"[yellow]{len(report.failed)} 个会话抽取失败，下次运行会重试：[/yellow]"
-            f"{', '.join(report.failed[:5])}"
-        )
+    return _print_extraction_problems(db, report.space_id, report.failed, report.skipped)
 
 
 def _span_text(start: str | None, end: str | None) -> str:

@@ -15,12 +15,21 @@ from cuemem.core.timeutil import normalize_partial_date
 from cuemem.llm import LLMClient
 from cuemem.write import build_turns
 from cuemem.write.entities import normalize_name
-from cuemem.write.extract import DATED_NOTE, ExtractionOutput, Extractor, render_session
+from cuemem.write.extract import (
+    DATED_NOTE,
+    LANGUAGE_SCOPE,
+    ExtractionOutput,
+    Extractor,
+    conversation_language,
+    render_session,
+)
 from cuemem.write.predicates import (
     legacy_value_key,
     normalize_predicate,
     normalize_value,
     registered_cardinality,
+    strict_key,
+    unicode_key,
 )
 
 WHEN = datetime(2023, 5, 20, 9, 0)
@@ -205,6 +214,67 @@ def test_turns_said_on_another_day_get_a_date_line() -> None:
     )
 
 
+def test_built_in_language_rule_only_knows_chinese_and_english() -> None:
+    """内置规则按汉字比例二选一（consolidation.language 存在的原因）：日文按汉字多少被当成中文
+    或英文，韩文、西班牙文、俄文都是英文。缺省路径上的这条规则不改（改了抽取请求就变了）。"""
+    labels = {
+        "私は東京に住んでいます。猫を二匹飼っています。": "Chinese",
+        "東京タワーに行きたい": "Chinese",
+        "ありがとうございます、とても助かりました": "English",
+        "저는 서울에 살고 있어요.": "English",
+        "Vivo en Madrid con mi perro.": "English",
+        "Я живу в Москве.": "English",
+        "我住在北京。": "Chinese",
+        "我住在臺北。": "Chinese",
+        "I live in Paris.": "English",
+    }
+    for text, label in labels.items():
+        assert conversation_language(session(("user", text))) == label, text
+
+
+def test_language_setting_changes_only_the_header_line(
+    settings: Settings, fake_api: FakeAPI
+) -> None:
+    """consolidation.language：None（缺省）时会话抬头与系统提示逐字不变；"auto" 让模型跟用户
+    的语言，别的值原样当作语言名，都附上“主语与谓词仍用英文、用户不列进实体”。"""
+    turns = session(("user", "私は東京に住んでいます。"), ("assistant", "いいですね。"))
+    default = render_session(turns, WHEN, assistant_chars=None)
+    assert default == (
+        "Conversation date: 2023-05-20 (Saturday)\n"
+        "Participants: User, Assistant (AI)\n"
+        "Language: Chinese\n"
+        "\n"
+        "[t0] User: 私は東京に住んでいます。\n"
+        "[t1] Assistant: いいですね。"
+    )
+    assert render_session(turns, WHEN, assistant_chars=None, language=None) == default
+    scope = (
+        ' (statements, descriptions and the summary; keep the subject "User" and the '
+        "predicates in English, and do not list the user as an entity)"
+    )
+    assert scope == LANGUAGE_SCOPE
+    for language, line in (
+        ("Japanese", "Language: Japanese" + scope),
+        ("Brazilian Portuguese", "Language: Brazilian Portuguese" + scope),
+        ("auto", "Language: the language the user writes in" + scope),
+        ("AUTO", "Language: the language the user writes in" + scope),
+    ):
+        text = render_session(turns, WHEN, assistant_chars=None, language=language)
+        assert text.split("\n") == [*default.split("\n")[:2], line, *default.split("\n")[3:]]
+
+    reply = json.dumps({"summary": "", "facts": [], "entities": []})
+    fake_api.chat_replies = [reply]
+    client = LLMClient(settings, http_client=fake_api.client())
+    Extractor(client).extract("s1", turns, WHEN)
+    Extractor(client, language="  Japanese\n").extract("s1", turns, WHEN)
+    Extractor(client, language=" \n").extract("s1", turns, WHEN)  # 只有空白：当作没设
+    plain, japanese, blank = (r["messages"] for r in fake_api.chat_requests)
+    assert blank == plain
+    assert plain[1]["content"] == render_session(turns, WHEN, assistant_chars=600)
+    assert japanese[1]["content"].split("\n")[2] == "Language: Japanese" + scope
+    assert japanese[0] == plain[0]  # 系统提示不变
+
+
 def test_predicate_normalization() -> None:
     assert normalize_predicate("Lives In") == "lives_in"
     assert normalize_predicate("employer") == "works_at"
@@ -227,6 +297,68 @@ def test_normalization_keeps_other_scripts() -> None:
     assert normalize_predicate("—") == "related_to"
     # 派生事实 ID 用的旧键不变
     assert legacy_value_key("The user has a dog named 초코.") == "user has a dog named"
+
+
+def test_strict_key_keeps_vowel_signs_of_indic_and_southeast_asian_scripts() -> None:
+    """元音符号、virama、声调以前被换成空格或删掉：'राम' 与 'रीमा' 的两个键都是 'र म'，不同的
+    人成了同一个实体；'पति'（丈夫）与 'पता'（地址）是同一个谓词。strict_key 与谓词现在留着
+    这些符号；第一个键（与由它派生的 ID）不变，仍然相同。"""
+    pairs = [
+        ("राम", "रीमा"),  # 印地文
+        ("मीना", "मोना"),
+        ("রিমা", "রীমা"),  # 孟加拉文
+        ("கமல்", "கமலா"),  # 泰米尔文
+        ("សុខ", "សុខា"),  # 高棉文
+        ("สิดา", "สีดา"),  # 泰文
+        ("မောင်", "မိုင်"),  # 缅文
+    ]
+    for one, other in pairs:
+        assert strict_key(one) != strict_key(other), (one, other)
+        assert unicode_key(one) == unicode_key(other)  # 第一个键照旧
+        assert normalize_name(one) == normalize_name(other)
+        assert normalize_value(one) == normalize_value(other)
+    assert unicode_key("राम") == "र म" and strict_key("राम") == "राम"
+    assert strict_key("สมชัย") == "สมชัย" and strict_key("Sri राम!") == "sri राम"
+    assert normalize_predicate("पति") == "पति" != normalize_predicate("पता")
+    assert normalize_predicate("ที่ อยู่") == "ที่_อยู่"
+
+
+def test_strict_key_and_predicates_without_script_marks_are_unchanged() -> None:
+    """没有这些文字的文本，键与原来逐字相同：重音照旧折叠，阿拉伯文与希伯来文的音符、假名的
+    浊点、表情符号与表意文字的变体选择符照旧去掉（按区块放行，而不是留下所有附加符号）。"""
+    keys = {
+        "Müller": "muller",
+        "Zoë": "zoe",
+        "Café": "cafe",
+        "８０００円": "8000円",
+        "がく": "かく",
+        "ﾊﾟﾝ": "ハン",
+        "Йван": "иван",
+        "مُحَمَّد": "محمد",
+        "שָׁלוֹם": "שלום",
+        "王芳": "王芳",
+        "서울": "\u1109\u1165\u110b\u116e\u11af",  # NFKD：拆成字母
+        "The Hague": "hague",
+        "My dog Max (golden retriever)": "dog max golden retriever",
+        "The user loves pizza ❤️": "user loves pizza",
+        "葛\U000e0100城": "葛 城",
+        "ꙗ꙯": "ꙗ",
+    }
+    for text, key in keys.items():
+        assert strict_key(text) == key, text
+    predicates = {
+        "Lives In": "lives_in",
+        "employer": "works_at",
+        "5K personal-best": "5k_personal_best",
+        "живёт в": "живёт_в",
+        "사는 곳": "사는_곳",
+        "_住んでいる 場所_": "住んでいる_場所",
+        "مُقِيم في": "م_ق_يم_في",
+        "最喜欢的颜色": "最喜欢的颜色",
+        "—": "related_to",
+    }
+    for text, key in predicates.items():
+        assert normalize_predicate(text) == key, text
 
 
 def test_normalization_of_latin_and_chinese_is_unchanged() -> None:

@@ -7,10 +7,12 @@
 它们每一轮都检索；这里每一轮先过检索控制器（N7）：
 
 1. **想起**：对最后一句用户消息跑控制器，选 L0（不检索，只给画像）/ L1 / L2；当前会话里
-   已经写进记忆、并且原样还在请求里的轮，检索时排除。请求不是以用户消息结尾时（工具调用的
-   后续请求、用户消息之后还有系统消息）不再检索一次：这个会话上一次为同一句用户消息想起的
-   证据块原样再用（见 Kept），响应头照它写；没有留着的（重启、停放过的会话、用户消息改过）
-   或者之后这个空间遗忘过时，对那句用户消息重新想起；
+   已经写进记忆、并且原样还在请求里的轮，检索时排除。最后一句用户消息之后还有助手或工具的
+   消息时（工具调用的后续请求，见 _last_user）不再检索一次：这个会话上一次为同一句用户消息
+   想起的证据块原样再用（见 Kept），响应头照它写；没有留着的（重启、停放过的会话、用户消息
+   改过）或者之后这个空间遗忘过时，对那句用户消息重新想起。用户消息之后只有系统（system、
+   developer）消息的请求（有的框架每轮在末尾加提醒）是新的一轮，与以用户消息结尾的相同
+   （第十轮体检 Q4）；
 2. **注入**：取到的画像、带有效期的事实与对话片段排成和 reader 相同的证据块，放在最后一句
    用户消息的前面（与 Mem0 的 proxy 相同的位置）；系统提示与之前的消息不动，
    供应商的前缀缓存照常命中。Chat Completions 没有状态，工具调用的后续请求里调用方重发的
@@ -30,12 +32,16 @@
 
 身份：请求体里的 user 字段，或请求头 X-CueMem-User（可加 X-CueMem-Agent；不是 ASCII 的 ID 写成
 utf-8''%E5%BC%A0%E4%B8%89 这样的 UTF-8 百分号编码，见 auth.header_id，或者放进 user 字段）；
-会话：请求头 X-CueMem-Session，不给时自动切分：请求里没有之前的消息（调用方开始了新的一段对话）
-或者空闲超过 idle_minutes 时开新的会话。并行的多段对话要各带自己的会话头，否则会混进同一个会话。
+会话：请求头 X-CueMem-Session（不是 ASCII 的或超过 80 个字符的名字换成带哈希后缀的 ID，见
+_session_name；实际用的 ID 在响应头里），不给时自动切分：请求里没有之前的消息（调用方开始了
+新的一段对话）或者空闲超过 idle_minutes 时开新的会话。并行的多段对话要各带自己的会话头，
+否则会混进同一个会话。
 一个用户（记忆空间）内存里同时进行中的会话最多 CUEMEM_MAX_OPEN_SESSIONS 个（默认 64）：再开新的时
 先停放最久没有请求的那个（会话照旧进行中、不抽取，调用方回来时接着写，闲置太久时照常交给抽取；
-整个进程最多停放 PARKED_KEPT 个，再多时最早停放的交给抽取）；有请求还没答完（在等上游、流还
-没读完）或者留着没写进去的写回的会话不停放，都是这样时 429（见 _make_room）。
+整个进程最多停放 PARKED_KEPT 个，再多时停放得最多的那个令牌——管理令牌、不鉴权时是那个用户——
+最早停放的交给抽取）；有请求还没
+答完（在等上游、流还没读完）或者留着没写进去的写回的会话不停放，都是这样时 429（见
+_make_room）。
 都没有用户、又没配默认用户时，请求原样转发、不碰记忆。限定作用域的令牌（api/auth.py）只能用
 作用域里的用户与 Agent（包括配置的默认用户）：之外的 403（OpenAI 格式），在检索、开会话与转发
 之前。
@@ -47,13 +53,30 @@ utf-8''%E5%BC%A0%E4%B8%89 这样的 UTF-8 百分号编码，见 auth.header_id�
 记得了（调用方写了 stream_options: {"include_usage": true}），代理不替调用方加这个参数（转发的
 请求逐字节不变；只有 /v1/responses 的流式由代理加），没有 usage 的流记成 proxy-unmetered
 角色的一行（token 数是 0，看得出有多少次没计量）。上游出错的请求不记；账本写不进去时只记
-警告，回答照样返回。按令牌的每日预算还没有。限定作用域的令牌可以另外写（第四轮体检，见
-api/auth.py；不写时转发的请求逐字节不变）：
+警告，回答照样返回。限定作用域的令牌可以另外写（第四轮体检，见 api/auth.py；不写时转发的请求
+逐字节不变）：
 models（只能用这些模型，之外 403；目录里的 extra_body 盖过调用方给的；列出的别名只放行它自己，
 不放行同一个模型 ID 的别的别名，见 _upstream）与 max_output_tokens（max_tokens、
 max_completion_tokens 不超过它，并且总按这个模型在目录里的写法 max_tokens_param 写上一份；n 只能
 是 1，否则 400）。都在检索、开会话与转发之前查。max_output_tokens 管不住调用方的开关
 （enable_thinking、thinking），只有 models 管得住。
+
+按令牌的每日预算（第十轮体检 Q19）：令牌写了 max_daily_tokens 时，它经 /v1/chat/completions 与
+/v1/responses 转发的补全，上游报的输入加输出的 token 数按（令牌的名字，服务器本地的日期）累计
+（账本里的 key_usage 表，与 cuemem usage --today 同一个“今天”；不写这一项的令牌不记、账本里
+没有这张表），到了预算之后的请求 429（rate_limit_error，code 是 budget_exceeded，Retry-After 是
+到本地零点的秒数），在检索、开会话与转发之前。数的是 token 不是钱：目录里的标价币种不一、有
+错峰系数。请求开始之前查，已经在路上的请求（最多 max_concurrent 个）还会用掉一些，可能超出。
+每次查都读账本：重启之后还在，与写同一个账本文件的另一个进程合计（同一个数据目录上的 cuemem serve
+与 cuemem proxy，要设了 CUEMEM_ALLOW_SHARED_DB=1 才开得起来）；
+账本写不进去时只按这个进程自己记的数算。这种令牌的流式请求由代理加上 stream_options:
+{"include_usage": true}（不然数不了），上游多发的那个只有用量的块不转给没要它的调用方；不认
+stream_options 的上游会因此回 400。管不到的：/v1/embeddings、/api、/api/v1、/mcp，与这个令牌
+写进去的内容之后抽取、向量化的花费；上游没报用量的 200 只数次数（unmetered）。调用方中途停下
+的流除外（第十轮复审）：用量的块排在回答的最后一块之后，读到 finish_reason 就断开的调用方拿到了
+整个回答、却一个 token 也不记，预算就拦不住它。这样的流按估计数记（_rough_tokens：转发的请求体
+与已经收到的回答里的文字，汉字等一个字一个 token，别的三个字符一个，一张 data URL 的图片算
+IMAGE_TOKENS 个），同样算一次 unmetered；偏高偏低都有，读完的流照旧按上游报的数。
 
 另外两个 OpenAI 兼容的接口：
 - /v1/responses：Responses API 的一个子集——输入是文字（字符串或 input_text 的消息）与用户
@@ -68,6 +91,19 @@ max_completion_tokens 不超过它，并且总按这个模型在目录里的写�
 - /v1/embeddings：交给配置里的向量模型（与记忆共用一个，不碰记忆、不进向量缓存），支持
   encoding_format 的 float 与 base64。
 
+trace 与日志（第十轮体检 Q13；以前这里的事件都记在没有打开的 trace 上，哪里也没写）：
+检索与写入照旧各写各的 retrieve、append。请求里有别的事——想起失败（proxy_recall_failed）、再用了
+留着的证据块（proxy_recall 带 reused）、写回没写进去（proxy_write_failed，kept 说留没留着重试）、
+写回丢掉了（proxy_write_dropped，reason 是 forgotten / backlog）、流没读完
+（proxy_stream_incomplete）——时在请求答完时另写一行名字是 proxy 的 trace（_write_trace），
+属性只有 space、session、stream、level、recalled 与 model，事件里只有计数、档位、出错的类型名
+与状态码：没有提问、回答、记忆 ID 与出错的原文，所以按内容遗忘不用找它，删除空间按 space 删掉
+它，过期按日期。照常想起、照常写回的请求不多写这一行。会话收尾（闲置、开了新的一段、退出）时
+丢掉或写不进去的记在名字是 proxy_close 的一行里。空间在请求期间被删掉、之后还是空的时不写。
+另外记日志（cuemem.api.proxy）：想起失败一条警告（同一个用户同一种出错只记一次，想起成功之后
+再记）；写回留着重试时一条警告（一个会话留着的都写进去之前只记一次）；因为遗忘丢掉的写回记
+INFO。
+
 请求体必须是 Content-Type: application/json，别的网站发来的浏览器请求（Origin 与 Host 不同）一律
 403（api.app.SameOriginOnly）：否则任何网页都能借访问者的浏览器往本机的代理写记忆、花上游的额度。
 """
@@ -78,15 +114,16 @@ import base64
 import hashlib
 import json
 import logging
+import math
 import re
 import threading
 import time
 import uuid
-from collections import OrderedDict, deque
+from collections import Counter, OrderedDict, deque
 from collections.abc import AsyncIterator, Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Annotated, Any
 
 import anyio
@@ -103,6 +140,7 @@ from cuemem.api.auth import (
     Keys,
     Principal,
     guard,
+    header_id,
     identity_headers,
     principal_of,
     space_cap_message,
@@ -113,7 +151,7 @@ from cuemem.api.failures import provider_failure
 from cuemem.api.limits import MAX_BODY_BYTES, MAX_OPEN_SESSIONS_ENV, open_session_limit
 from cuemem.config import ModelSpec, UnknownModel
 from cuemem.core.ids import sortable_session_id
-from cuemem.core.trace import record_event
+from cuemem.core.trace import Trace, error_fields
 from cuemem.embed import CachedEmbedder, TextEmbedder
 from cuemem.errors import EmbeddingAPIError, VectorStoreFullError
 from cuemem.evidence import (
@@ -132,16 +170,56 @@ from cuemem.write.online import worth_retrying
 logger = logging.getLogger(__name__)
 
 _SESSION_ID = re.compile(r"[^A-Za-z0-9_.:-]")
+
+
+def _session_name(raw: str) -> str:
+    """请求头 X-CueMem-Session → 会话 ID（A-Za-z0-9_.:- 之外的字符换成 _，最多 80 个字符）。
+
+    不超过 80 个字符的 ASCII 名字与以前相同。不是 ASCII 的（原样的 UTF-8，或 utf-8''<百分号
+    编码>，见 auth.header_id：同一个名字的两种写法得到同一个 ID）与更长的：前 64 个字符加上
+    名字的 SHA-1 的前 8 位（第十轮体检 Q8，与集成里的做法相同）。以前不是 ASCII 的字符全成了
+    _、80 个字符之后的直接截掉：'订单一' 与 '订单二' 都是 '___'，两段对话并成一个会话。只差在
+    被换掉的 ASCII 标点上的名字（'a b' 与 'a_b'）照旧是同一个：已有的 ID 不变。"""
+    try:
+        name = header_id(raw) or raw
+    except ValueError:  # 写错的 utf-8'' 值、带控制字符：照原样的值算，不为此回 400
+        name = raw
+    safe = _SESSION_ID.sub("_", name)
+    if name == raw and raw.isascii() and len(safe) <= 80:
+        return safe
+    digest = hashlib.sha1(name.encode("utf-8", "surrogatepass")).hexdigest()[:8]
+    return f"{safe[:64]}-{digest}"
+
+
 MAX_EMBED_INPUTS = 2048  # 与 OpenAI 的上限相同
 # 一个会话写不进去、留着重试的写回最多这么多次、这么大（文字与图片 data URL 的字符数，
 # evidence.payload_size）：长时间故障而调用方一直在说话时，超出的丢掉最早的，不让内存一直长
 MAX_UNSAVED = 100
 MAX_UNSAVED_BYTES = 32 * 1024 * 1024
 # 为腾出名额而停放的会话（见 MemoryProxy._make_room）最多记这么多个（每个空间各自的
-# CUEMEM_MAX_OPEN_SESSIONS 之外，整个进程合计）：再多时最早停放的那个照闲置结束交给抽取。
+# CUEMEM_MAX_OPEN_SESSIONS 之外，整个进程合计）：再多时停放得最多的那个令牌（没有令牌时是空间）
+# 最早停放的那个照闲置结束交给抽取。
 # 停放的会话照旧进行中（数据库里的进行中标记与 MemorySystem 的登记都留着），每个只占一个键与
 # 一个时间
 PARKED_KEPT = 4096
+# 估计 token 数（_rough_tokens）时一张 data URL 的图片算这么多个：各家按分辨率算，几百到两千多
+IMAGE_TOKENS = 1000
+# 不认识的模型名在警告、400 的出错与 MemoryProxy._warned 里最多写这么多个字符（见 _short）
+MODEL_NAME_SHOWN = 200
+MODEL_NAMES_WARNED = 1000  # 记过警告的模型名最多这么多个，之后的新名字不再警告
+RECALL_WARNED = 1000  # 记着"想起失败已经警告过"的（空间，出错类型）最多这么多个（_warn_recall）
+
+
+def _short(value: Any, shown: int = MODEL_NAME_SHOWN) -> str:
+    """请求里的模型名写进日志、出错与 _warned 之前：超过 shown 个字符的只留开头，加 "…"。
+    名字是调用方写的，最长能到请求体的上限（第十轮体检 Q6）。403 里的用户与 Agent 也这样写。"""
+    text = value if isinstance(value, str) else str(value)
+    return text if len(text) <= shown else text[:shown] + "…"
+
+
+def _now() -> datetime:
+    """现在（服务器本地时间）：每日预算的“今天”与到零点还有多久。单独写出来，测试里换掉。"""
+    return datetime.now()
 
 
 class ProxyError(Exception):
@@ -163,7 +241,7 @@ class ProxyError(Exception):
         self.headers = dict(headers or {})
 
     def response(self) -> JSONResponse:
-        return JSONResponse(self.body, self.status, self.headers)
+        return _JSON(self.body, self.status, self.headers)
 
 
 @dataclass
@@ -179,10 +257,13 @@ class Unsaved:
 
 @dataclass
 class Kept:
-    """一个会话最近一次想起的结果，留给这一轮里不以用户消息结尾的请求（工具调用的后续）再用。
+    """一个会话最近一次想起的结果，留给这一轮的后续请求（工具调用的后续，见 _last_user）再用。
 
     digest：注入的那句用户消息写回时的样子（stored_text(_storable(...))，与 _in_context 的
-    比对相同）的 SHA-256：调用方重发的还是这一句才再用。epoch：想起之前这个空间删过几次发言
+    比对相同）的 SHA-256：调用方重发的还是这一句才再用。anchor：这句用户消息在 messages 里的
+    位置，也要相同：一轮的工具循环里它不变；每个请求都以助手消息结尾的调用方（续写前缀）
+    之后一轮说了同样的话时位置不同，重新想起（第十轮体检 Q4；以前再用上一轮的证据块）。
+    epoch：想起之前这个空间删过几次发言
     （MemoryDB.turn_epoch）：之后遗忘过就不再用，重新想起。block 为空的也留着（没有画像的 L0
     不用再想一遍）。证据块里的相对时间与它一起不变：再放进去的要与第一次逐字节相同。期间后台
     抽取出的新事实、刚过期的事实不会进来，最多留到会话结束（idle_minutes）。"""
@@ -193,6 +274,7 @@ class Kept:
     reasons: list[str]
     recalled: int
     epoch: int
+    anchor: int
 
 
 @dataclass
@@ -223,6 +305,10 @@ class Run:
     kept: Kept | None = None
     busy: int = 0
     ended: bool = False
+    warned: bool = False  # 留着重试的写回已经记过警告（MemoryProxy._save），都写进去之后再记
+    forget0: int = 0  # 开始时这个空间的 forget_epoch（收尾的 trace 要不要写，见 _finish）
+    # 停放的名额算在谁头上（MemoryProxy._holder）：开这个会话的令牌，没有令牌时是空间
+    holder: tuple[str, str] = ("", "")
 
     def keep(self, unsaved: Unsaved) -> None:
         self.unsaved.append(unsaved)
@@ -232,6 +318,8 @@ class Run:
         """丢掉最早的 count 次写回。"""
         self.unsaved_bytes -= sum(u.size for u in self.unsaved[:count])
         del self.unsaved[:count]
+        if not self.unsaved:
+            self.warned = False
 
 
 @dataclass
@@ -242,7 +330,8 @@ class Turn:
     user_id: str | None = None
     agent_id: str | None = None
     run: Run | None = None
-    write_user: dict[str, Any] | None = None  # 要写回的用户消息（OpenAI 格式）
+    # 要写回的用户消息（OpenAI 格式）；后续请求（见 _last_user）没有，只写回回答
+    write_user: dict[str, Any] | None = None
     anchor: int | None = None  # 最后一句用户消息在 messages 里的位置：证据块放进这一句
     level: str = "none"
     reasons: list[str] = field(default_factory=list)
@@ -252,6 +341,14 @@ class Turn:
     released: bool = False  # 这次请求已经从 run.busy 里减掉（MemoryProxy._release）
     spec: ModelSpec | None = None  # 转发用的模型（目录里的一项）与它在账本里的别名（_meter）
     alias: str = ""
+    # 令牌写了 max_daily_tokens 时它的名字与预算（_meter 按名字累计，见模块说明）；否则 None
+    key: str | None = None
+    budget: int | None = None
+    rough: int = 0  # 转发的请求体估计的 token 数（_rough_tokens），流被调用方停下时用（_Relay）
+    # 这次请求的 trace（见模块说明的"trace 与日志"）：不放进 start_trace 的上下文变量（检索与
+    # 写入照旧各写各的 retrieve、append），由 _release 写；forget0 是开始时的 forget_epoch
+    trace: Trace | None = None
+    forget0: int = 0
 
 
 class MemoryProxy:
@@ -286,11 +383,24 @@ class MemoryProxy:
         self._http = http_client or httpx2.Client(timeout=300.0)
         self._clock = clock
         self._runs: dict[tuple[str, str | None], Run] = {}
-        # 停放的会话（_make_room）：键 -> (会话 ID, 最后一次请求的时间)，按停放的先后
-        self._parked: OrderedDict[tuple[str, str | None], tuple[str, float]] = OrderedDict()
+        # 停放的会话（_make_room）：键 -> (会话 ID, 最后一次请求的时间, 算在谁头上)，按停放的先后
+        self._parked: OrderedDict[tuple[str, str | None], tuple[str, float, tuple[str, str]]] = (
+            OrderedDict()
+        )
         self._adopted: set[str] = set()  # 接手过崩溃前留下的会话的空间
         self._warned: set[str] = set()  # 已经警告过的不认识的模型名
+        # （令牌的名字，日期）-> 这个进程替它转发的 token 数（只有写了 max_daily_tokens 的令牌）
+        self._spent: dict[tuple[str, str], int] = {}
+        # 已经记过警告的想起失败（空间，出错的类型）：同一种只记一次，想起成功之后再记（_evidence）
+        self._recall_warned: set[tuple[str, str]] = set()
         self._lock = threading.Lock()
+        # 这个进程丢掉的写回数（write_backs，/health 的 write_backs_dropped）。自己的一把小锁：
+        # 丢的地方拿着 run.lock，不能再去拿 self._lock（顺序是先 self._lock、后 run.lock）
+        self._dropped = 0
+        self._dropped_lock = threading.Lock()
+        # 每挡回一个请求（429）通知一次，参数是原因（open_sessions、spaces、budget）。默认 None；
+        # 开了 /metrics 的应用把它设成 Metrics.throttled（api/metrics.py）
+        self.on_throttle: Callable[[str], None] | None = None
         system.start_worker()  # 会话结束后的抽取在后台完成
 
     # ---------- 请求 ----------
@@ -351,6 +461,19 @@ class MemoryProxy:
         turn, upstream, url, auth = self._prepare(body, headers, principal)
         # 返回 _Relay 时请求还没答完（它结束时 _release）；别的出口在这里就答完了
         try:
+            if turn.trace is not None:
+                turn.trace.attrs["stream"] = True
+            # 有每日预算的令牌：流里要有用量才数得了。调用方没要时代理替它要，多出来的那个只有
+            # 用量的块不转给它（_Relay）；没有预算的令牌照旧逐字节不变
+            options = upstream.get("stream_options")
+            asked = turn.budget is not None and not (
+                isinstance(options, dict) and options.get("include_usage") is True
+            )
+            if asked:
+                kept = options if isinstance(options, dict) else {}
+                upstream["stream_options"] = {**kept, "include_usage": True}
+            if turn.budget is not None:
+                turn.rough = _rough_tokens(upstream)
             request = self._http.build_request("POST", url, json=upstream, headers=auth)
             extra = _headers(turn, upstream["model"])
             started = time.perf_counter()
@@ -367,7 +490,7 @@ class MemoryProxy:
                     response.close()
                 self._release(turn)
                 return response.status_code, iter([content]), {**extra, **_retry_headers(response)}
-            return 200, _Relay(self, turn, response, started), extra
+            return 200, _Relay(self, turn, response, started, drop_usage_chunk=asked), extra
         except BaseException:
             self._release(turn)
             raise
@@ -456,7 +579,7 @@ class MemoryProxy:
         with self._lock:
             stale = [k for k, r in self._runs.items() if now - r.last_seen >= self.idle_s]
             runs = [self._runs.pop(k) for k in stale]
-            parked = [k for k, (_, seen) in self._parked.items() if now - seen >= self.idle_s]
+            parked = [k for k, (_, seen, _) in self._parked.items() if now - seen >= self.idle_s]
             runs += [self._unpark(k) for k in parked]
         for run in runs:
             self._finish(run)
@@ -466,6 +589,21 @@ class MemoryProxy:
         """内存里进行中的会话数（不含停放的，见 parked_runs）。"""
         with self._lock:
             return len(self._runs)
+
+    def write_backs(self) -> tuple[int, int]:
+        """（留着等重试的写回数，这个进程启动以来丢掉的写回数），/health 用（第十轮体检 Q12）：
+        向量接口故障时请求照常 200，写回留在内存里（每个会话最多 MAX_UNSAVED 次），进程退出时
+        再试一次、还写不进去就丢了；以前两个探活都看不出来。只拿 self._lock，不拿会话的锁
+        （它在写回的网络调用期间一直被持有，/health 在事件循环上）。停放的会话没有留着的写回
+        （见 _make_room）。"""
+        with self._lock:
+            waiting = sum(len(run.unsaved) for run in self._runs.values())
+        with self._dropped_lock:
+            return waiting, self._dropped
+
+    def _count_dropped(self, count: int = 1) -> None:
+        with self._dropped_lock:
+            self._dropped += count
 
     def parked_runs(self) -> int:
         """停放的会话数（见 _make_room）。"""
@@ -484,14 +622,18 @@ class MemoryProxy:
         """取走一个停放的会话（调用方持有 self._lock），还原成 Run 交给 _finish：它没有留着的
         写回，也没有还没答完的请求（这样的会话不停放，见 _make_room），_finish 只是把它交给
         抽取。"""
-        sid, seen = self._parked.pop(key)
+        sid, seen, _ = self._parked.pop(key)
         return Run(key[0], sid, seen)
 
     def _finish(self, run: Run) -> None:
         """会话结束：没写进去的写回最后再写一次（见 Run），再交给后台抽取。"""
+        # 没有请求的收尾：这里丢掉的、写不进去的记在 proxy_close 的 trace 里，有事件才写
+        trace = Trace("proxy_close", space=run.space, session=run.session_id)
         with run.lock:
             run.ended = True  # 之后才到的写回（这个会话还有请求没答完）不再留着，见 _write_back
-            self._save(run, final=True)
+            self._save(run, final=True, trace=trace)
+        if trace.events:
+            self.system.write_note(trace, since=run.forget0, wait=True)
         self.system.close_session(run.space, run.session_id)
 
     def _run(
@@ -502,11 +644,14 @@ class MemoryProxy:
         fresh: bool = False,
         user_id: str | None = None,
         agent_id: str | None = None,
+        principal: Principal | None = None,
     ) -> Run:
         """这次请求属于哪个会话。fresh：请求里没有之前的对话（调用方开始了新的一段），
         没指定会话时结束上一段、开新的一段——会话的边界跟着调用方的对话走。user_id、agent_id：
-        这个空间是谁的（space_for 的参数，写回时用）。"""
+        这个空间是谁的（space_for 的参数，写回时用）。principal：请求的令牌，停放的名额算在它
+        头上（见 _make_room）。"""
         now = self._clock()
+        holder = self._holder(space, principal)
         self.close_idle()
         self._adopt(space, explicit)
         key = (space, explicit)
@@ -526,7 +671,7 @@ class MemoryProxy:
                     parked = None
                 if run is None:
                     try:
-                        evicted = self._make_room(space)
+                        evicted = self._make_room(space, holder)
                     except ProxyError:
                         # 第八轮复审：腾不出名额（429）时停放的会话放回去，照旧由 close_idle、
                         # close_all 交给抽取；以前它两边都不在，一直进行中
@@ -541,7 +686,8 @@ class MemoryProxy:
                         if parked is not None
                         else explicit or sortable_session_id("proxy", when)
                     )
-                    run = Run(space, sid, now, user_id=user_id, agent_id=agent_id)
+                    run = Run(space, sid, now, user_id=user_id, agent_id=agent_id, holder=holder)
+                    run.forget0 = self.system.forget_epoch(space)
                     self._runs[key] = run
                     # 进行中：每轮照常写入，但不抽取（停放过的会话还开着，open_session 什么也不做）
                     self.system.open_session(space, sid)
@@ -573,8 +719,45 @@ class MemoryProxy:
         with self._lock:
             run.busy -= 1
             run.last_seen = self._clock()
+        self._write_trace(turn)
 
-    def _make_room(self, space: str) -> Run | None:
+    def _write_trace(self, turn: Turn) -> None:
+        """请求答完时写它的 trace（一行，名字 proxy）。只是照常想起（没有再用留着的证据块）的
+        请求不写：那次检索自己的 retrieve trace 里都有，不为每个请求多写一行。空间在请求期间被
+        删掉、现在还是空的也不写（MemorySystem.write_note）；这个空间正在遗忘时等它做完（写回
+        本来也要等）。不抛出。"""
+        trace = turn.trace
+        if trace is None:
+            return
+        try:
+            plain = [e for e in trace.events if e["kind"] == "proxy_recall" and not e.get("reused")]
+            if len(plain) == len(trace.events):
+                return
+            trace.attrs.update(level=turn.level, recalled=turn.recalled, model=turn.alias)
+            self.system.write_note(trace, since=turn.forget0, wait=True)
+        except Exception:
+            logger.debug("The trace of a proxy request was not written", exc_info=True)
+
+    @staticmethod
+    def _note(trace: Trace | None, kind: str, **data: Any) -> None:
+        """往请求的 trace 记一个事件（没有 trace 时什么也不做）。data 里只有计数、档位与出错的
+        类型：不放提问、回答、记忆 ID 与出错的原文（遗忘按内容找不到事件里的它们）。"""
+        if trace is not None:
+            trace.add_event(kind, **data)
+
+    def _throttled(self, reason: str) -> None:
+        if self.on_throttle is not None:
+            self.on_throttle(reason)
+
+    @staticmethod
+    def _holder(space: str, principal: Principal | None) -> tuple[str, str]:
+        """停放的会话算在谁头上：限定作用域的令牌按令牌的名字，管理令牌与不鉴权时按空间
+        （分不出是谁）。"""
+        if principal is None or principal.admin:
+            return ("space", space)
+        return ("key", principal.name)
+
+    def _make_room(self, space: str, holder: tuple[str, str]) -> Run | None:
         """_run 开新会话之前（调用方持有 self._lock）：这个空间内存里进行中的会话没到 max_open_runs
         个时 None；到了时把其中最久没有请求、没有留着重试的写回、没在写回、也没有请求还没答完
         （busy）的那个停放，没有这样的会话时 ProxyError 429。以前不限：调用方每换一个
@@ -591,7 +774,13 @@ class MemoryProxy:
         闲置太久时由 close_idle 交给抽取，退出时由 close_all。第八轮体检 P1：以前这里直接结束它
         （交给抽取），调用方回来接着写时会话又打开、长了，下次结束时整个空间重放
         （Consolidator._replay_regrown）：一个用户的并行会话多于上限时每次腾名额都重放一遍。
-        停放的会话超过 PARKED_KEPT 个时返回最早停放的那个（调用方结束它，交给抽取）。"""
+        停放的会话超过 PARKED_KEPT 个时返回停放得最多的那一方（holder，见 _holder）最早停放的那个
+        （调用方结束它，交给抽取；一样多时先算这次请求的这一方）。第十轮体检 Q6：以前是整个进程
+        最早停放的那个，不管是谁的——一个令牌不停地换会话名就能把别的用户停放的会话一个个挤出去，
+        各自提前结束（回来接着写时整个空间重放）。只结束自己最早的也不行：先停满 PARKED_KEPT 个的
+        令牌让别人每停放一个就结束一个。第十轮复审：按令牌数而不是按空间数——用户写成通配的令牌
+        （后端服务的那种）把停放的会话摊在许多空间里、每个空间一两个时，按空间数最多的反而是只有
+        几个停放会话的别的用户。停放的会话算在开它的那个令牌头上。"""
         mine = [k for k, r in self._runs.items() if r.space == space]
         if len(mine) < self.max_open_runs:
             return None
@@ -603,6 +792,7 @@ class MemoryProxy:
             and self._runs[k].busy == 0
         ]
         if not idle:
+            self._throttled("open_sessions")
             raise ProxyError(
                 429,
                 f"This user already has {len(mine)} open memory sessions (the limit is "
@@ -614,9 +804,12 @@ class MemoryProxy:
             )
         oldest = min(idle, key=lambda k: self._runs[k].last_seen)
         run = self._runs.pop(oldest)
-        self._parked[oldest] = (run.session_id, run.last_seen)
+        self._parked[oldest] = (run.session_id, run.last_seen, run.holder)
         if len(self._parked) > PARKED_KEPT:
-            return self._unpark(next(iter(self._parked)))
+            held = Counter(parked[2] for parked in self._parked.values())
+            top = max(held.values())
+            most = holder if held[holder] == top else next(h for h, n in held.items() if n == top)
+            return self._unpark(next(k for k, parked in self._parked.items() if parked[2] == most))
         return None
 
     def _adopt(self, space: str, explicit: str | None) -> None:
@@ -640,8 +833,11 @@ class MemoryProxy:
             if exc.status == 503:  # 缺 Key 排在令牌的作用域之后：越权的请求照旧先 403
                 self._identity(body, headers, principal)
             raise
+        budget = self._check_budget(principal)
         turn = self._recall(body, headers, principal)
         turn.spec, turn.alias = spec, alias
+        if principal is not None and budget is not None:
+            turn.key, turn.budget = principal.name, budget
         if turn.anchor is not None and turn.block:
             # 放进最后一句用户消息；它之后的消息（工具调用与结果等）原样接在后面。请求以用户
             # 消息结尾时后面没有东西，与以前逐字节相同
@@ -655,40 +851,52 @@ class MemoryProxy:
 
     def _identity(
         self, body: dict[str, Any], headers: Mapping[str, str], principal: Principal | None
-    ) -> tuple[Any, str | None]:
-        """请求的用户与 Agent；用户不在令牌的作用域里时 ProxyError（403）。"""
+    ) -> tuple[str | None, str | None, str | None]:
+        """请求的用户、Agent 与它们的记忆空间（没有用户时都是 None：不碰记忆）。ID 不是字符串、
+        超过 sdk.MAX_ID_CHARS 个字符时 ProxyError（400），用户不在令牌的作用域里时 403，都在开
+        会话、检索与转发之前。第十轮体检 Q7：以前不限长度（1 MiB 的 user 每个请求让数据库长
+        16 到 30 MB），管理令牌与不鉴权时不是字符串的 user 是 500。"""
         try:  # 不是 ASCII 的 ID：原样的 UTF-8 或 utf-8''<百分号编码>（auth.header_id）
             header_user, agent_id = identity_headers(headers)
         except ValueError as exc:
             raise ProxyError(400, str(exc), param="user") from None
         user_id = header_user or body.get("user") or self.default_user
-        if (  # 在开会话、检索之前；管理令牌不限制
-            user_id is not None
-            and principal is not None
-            and not principal.admin
-            and (not isinstance(user_id, str) or not principal.allows(space_for(user_id, agent_id)))
-        ):
+        if user_id is None:
+            return None, agent_id, None
+        scoped = principal is not None and not principal.admin  # 管理令牌不限制
+        space: str | None = None
+        if isinstance(user_id, str) or not scoped:  # 限定作用域的令牌下不是字符串的照旧 403
+            try:
+                space = space_for(user_id, agent_id)
+            except ValueError as exc:  # 出错里只有长度，没有 ID 本身
+                raise ProxyError(400, str(exc), param="user") from None
+        if principal is not None and scoped and (space is None or not principal.allows(space)):
             raise ProxyError(
                 403,
-                f"This API key cannot access the memories of user {user_id!r}"
-                + (f" with agent {agent_id!r}" if agent_id else "")
+                f"This API key cannot access the memories of user {_short(repr(user_id), 80)}"
+                + (f" with agent {_short(repr(agent_id), 80)}" if agent_id else "")
                 + ": use a user in its scope (the user field or the X-CueMem-User header).",
                 kind="permission_error",
                 param="user",
                 code="forbidden",
             )
-        return user_id, agent_id
+        return user_id, agent_id, space
 
     def _recall(
         self, body: dict[str, Any], headers: Mapping[str, str], principal: Principal | None
     ) -> Turn:
-        user_id, agent_id = self._identity(body, headers, principal)
+        user_id, agent_id, space = self._identity(body, headers, principal)
         messages = body.get("messages") or []
-        if user_id is None or not messages:
+        if user_id is None or space is None or not messages:
             return Turn(space=None)
-        space = space_for(user_id, agent_id)
+        # 带着用户的请求要读这些消息：形状不对的在这里 400（以前 500）。没有用户的照旧原样转发，
+        # 由上游判断；内容块形状不对的也交给上游（message_text 等跳过它们）
+        if not isinstance(messages, list) or not all(isinstance(m, dict) for m in messages):
+            raise ProxyError(400, "messages must be a list of message objects.", param="messages")
+        anchor, follow_up = _last_user(messages)
         held = spaces_over_cap(principal, space, self.system.db.space_ids)
         if held is not None and principal is not None:  # 令牌的 max_spaces（api/auth.py）
+            self._throttled("spaces")
             raise ProxyError(
                 429,
                 space_cap_message(principal, held),
@@ -697,9 +905,12 @@ class MemoryProxy:
                 headers={"x-should-retry": "false"},  # 等也没用：要删空间或调高上限
             )
         # 新的空间、本地向量库又没有余量建它：在开会话、转发之前 503，不让这一轮写不进去。空间的
-        # 第一张图片要另建图片集合，同样先查（第九轮体检 P3）：以前转发、回答之后写回才失败
+        # 第一张图片要另建图片集合，同样先查（第九轮体检 P3）：以前转发、回答之后写回才失败。
+        # 图片在要写回的那句用户消息里（后续请求不写用户消息）
         try:
-            self.system.vectors.check_room(space, images=self._stores_image(messages[-1]))
+            self.system.vectors.check_room(
+                space, images=not follow_up and self._stores_image(messages[anchor])
+            )
         except VectorStoreFullError as exc:
             raise ProxyError(
                 503,
@@ -709,10 +920,21 @@ class MemoryProxy:
                 headers={"x-should-retry": "false"},  # 要运营者处理，自动重试也一样
             ) from exc
         explicit = headers.get("x-cuemem-session")
-        session = _SESSION_ID.sub("_", explicit)[:80] if explicit else None
-        earlier = [m for m in messages[:-1] if m.get("role") in ("user", "assistant")]
-        run = self._run(space, session, fresh=not earlier, user_id=user_id, agent_id=agent_id)
+        session = _session_name(explicit) if explicit else None
+        # 之前的消息：新的一轮里是最后一句用户消息之前的（它后面的系统消息不算），后续请求照旧
+        before = messages[:-1] if follow_up else messages[:anchor]
+        earlier = [m for m in before if m.get("role") in ("user", "assistant")]
+        run = self._run(
+            space,
+            session,
+            fresh=not earlier,
+            user_id=user_id,
+            agent_id=agent_id,
+            principal=principal,
+        )
         turn = Turn(space=space, user_id=user_id, agent_id=agent_id, run=run)
+        turn.trace = Trace("proxy", space=space, session=run.session_id, stream=False)
+        turn.forget0 = self.system.forget_epoch(space)
         try:
             self._evidence(turn, run, messages, earlier)
         except BaseException:  # 会话已经记了这次请求（run.busy）：到此为止
@@ -725,13 +947,12 @@ class MemoryProxy:
     ) -> None:
         """_recall 的后一半：给这次请求（turn）想起证据块，或者再用这一轮留着的。"""
         space = run.space
-        users = [i for i, m in enumerate(messages) if m.get("role") == "user"]
-        if not users:
+        anchor, follow_up = _last_user(messages)
+        if anchor < 0:
             return
-        turn.anchor = users[-1]
-        asked = messages[turn.anchor]
-        # 不以用户消息结尾：工具调用的后续请求（或用户消息之后还有系统消息），只写回回答
-        follow_up = turn.anchor != len(messages) - 1
+        turn.anchor = anchor
+        asked = messages[anchor]
+        # 后续请求（用户消息之后有助手、工具的消息）只写回回答；后面只有系统消息的是新的一轮
         if not follow_up:
             turn.write_user = asked
             run.kept = None  # 新的一轮：上一轮想起的不再用（这次想不起来时也不用）
@@ -741,12 +962,18 @@ class MemoryProxy:
         digest = _digest(asked)
         epoch = self.system.db.turn_epoch(space)  # 在想起之前记：之后的遗忘都比得出来
         kept = run.kept
-        if follow_up and kept is not None and kept.digest == digest and kept.epoch == epoch:
+        if (
+            follow_up
+            and kept is not None
+            and kept.digest == digest
+            and kept.anchor == anchor
+            and kept.epoch == epoch
+        ):
             # 这一轮已经想起过、之后没有遗忘过：原样再用，不再检索
             turn.level, turn.reasons = kept.level, list(kept.reasons)
             turn.recalled, turn.block, turn.epoch = kept.recalled, kept.block, kept.epoch
-            record_event(
-                "proxy_recall", space=space, level=turn.level, recalled=turn.recalled, reused=True
+            self._note(
+                turn.trace, "proxy_recall", level=turn.level, recalled=turn.recalled, reused=True
             )
             return
         turn.epoch = epoch
@@ -759,13 +986,37 @@ class MemoryProxy:
                 exclude=self._in_context(space, run.session_id, earlier),
             )
         except Exception as exc:  # 想不起来不该让这一轮失败：不注入记忆，照常转发
-            record_event("proxy_recall_failed", space=space, error=f"{type(exc).__name__}: {exc}")
+            self._note(turn.trace, "proxy_recall_failed", **error_fields(exc))
+            self._warn_recall(space, exc)
             turn.level = "error"
             return
+        with self._lock:  # 想起来了：之后再失败时再记警告
+            self._recall_warned = {k for k in self._recall_warned if k[0] != space}
         turn.level, turn.reasons = evidence.level, evidence.reasons
         turn.recalled, turn.block = evidence.recalled, evidence.block
-        run.kept = Kept(digest, turn.block, turn.level, list(turn.reasons), turn.recalled, epoch)
-        record_event("proxy_recall", space=space, level=turn.level, recalled=turn.recalled)
+        run.kept = Kept(
+            digest, turn.block, turn.level, list(turn.reasons), turn.recalled, epoch, anchor
+        )
+        self._note(turn.trace, "proxy_recall", level=turn.level, recalled=turn.recalled)
+
+    def _warn_recall(self, space: str, exc: Exception) -> None:
+        """想起失败记一条警告：同一个空间同一种出错只记一次，想起成功之后再失败时再记（与
+        ConsolidationWorker._fail 相同）；以前只有响应头 X-CueMem-Level: error。警告里只有出错的
+        类型与状态码，完整的出错在 DEBUG。"""
+        fields = error_fields(exc)
+        what = fields["error"] + (f", status {fields['status']}" if fields["status"] else "")
+        with self._lock:
+            if len(self._recall_warned) >= RECALL_WARNED:  # 不让它一直长：清空，各自再记一次
+                self._recall_warned.clear()
+            first = (space, fields["error"]) not in self._recall_warned
+            self._recall_warned.add((space, fields["error"]))
+        if first:
+            logger.warning(
+                "CueMem could not recall memories for a proxy request (%s); forwarding without "
+                "them.",
+                what,
+            )
+        logger.debug("Proxy recall failed", exc_info=exc)
 
     def _stores_image(self, message: Any) -> bool:
         """这句消息写回时会不会存图片（要用图片集合）：配了图片库与图片向量、是用户消息、带着
@@ -875,22 +1126,30 @@ class MemoryProxy:
     def _check_model(self, requested: Any, known: Collection[str], used: str) -> None:
         """请求的 model 不在 known 里时：unknown_model 是 reject 时报 400（OpenAI 的
         model_not_found，列出转发得了的别名），否则照旧改用 used，每个模型名记一次警告（响应头
-        X-CueMem-Model 写着实际用的模型）。没给 model 的请求不算：没有要求哪个模型。"""
+        X-CueMem-Model 写着实际用的模型）。没给 model 的请求不算：没有要求哪个模型。
+
+        模型名是调用方写的：警告、出错与 _warned 里只写它的前 MODEL_NAME_SHOWN 个字符（_short；
+        开头相同的两个长名字算一个），_warned 记满 1000 个之后的新名字不再警告。第十轮体检 Q6：
+        以前照原样存、照原样写日志（一个名字最长是请求体的上限），记满之后每个请求都再警告
+        一次。"""
         if requested is None or (isinstance(requested, str) and requested in known):
             return
         if self.unknown_model == "reject":
             raise ProxyError(
                 400,
-                f"The model {requested!r} is not served by this proxy. Use one of: "
+                f"The model {_short(requested)!r} is not served by this proxy. Use one of: "
                 f"{', '.join(self._available_aliases())} (see GET /v1/models).",
                 param="model",
                 code="model_not_found",
             )
-        name = str(requested)
+        name = _short(requested)
+        full = False
         with self._lock:
-            first = name not in self._warned
-            if first and len(self._warned) < 1000:  # 调用方乱写的模型名不能让它无限长大
+            # 调用方乱写的模型名不能让它无限长大：记满之后的新名字不记、也不警告
+            first = name not in self._warned and len(self._warned) < MODEL_NAMES_WARNED
+            if first:
                 self._warned.add(name)
+                full = len(self._warned) == MODEL_NAMES_WARNED
         if first:
             logger.warning(
                 "Model %r is not in the CueMem model catalog: using %s instead (see the "
@@ -898,13 +1157,71 @@ class MemoryProxy:
                 name,
                 used,
             )
+        if full:
+            logger.warning(
+                "%d different unknown model names seen: further ones are not logged (see the "
+                "X-CueMem-Model response header).",
+                MODEL_NAMES_WARNED,
+            )
 
-    def _meter(self, turn: Turn, usage: Usage | None, latency_ms: float) -> None:
+    def _check_budget(self, principal: Principal | None) -> int | None:
+        """令牌的每日预算（max_daily_tokens；没写、管理令牌、不鉴权时 None）。今天已经用到了时
+        ProxyError（429，见模块说明）。用掉的取这个进程自己记的与账本里的较大者：账本里有重启
+        之前的与别的进程的，账本写不进去时自己记的还在。"""
+        if principal is None or principal.admin or principal.max_daily_tokens is None:
+            return None
+        budget, now = principal.max_daily_tokens, _now()
+        day = now.date().isoformat()
+        with self._lock:
+            used = self._spent.get((principal.name, day), 0)
+        try:
+            used = max(used, self.system.ledger.key_tokens(principal.name, day))
+        except Exception as exc:  # 账本读不了（已经关了等）：按自己记的算
+            logger.warning(
+                "读不出令牌今天的用量，按这个进程记的算：%s: %s", type(exc).__name__, exc
+            )
+        if used < budget:
+            return budget
+        midnight = datetime.combine(now.date() + timedelta(days=1), datetime.min.time())
+        self._throttled("budget")
+        raise ProxyError(
+            429,
+            f"This API key has used its daily token budget ({used} of {budget} tokens today). "
+            "It resets at midnight, server time.",
+            kind="rate_limit_error",
+            code="budget_exceeded",
+            headers={
+                "Retry-After": str(max(1, math.ceil((midnight - now).total_seconds()))),
+                "x-should-retry": "false",  # 马上重试也一样：等到第二天，或者请运营者调高预算
+            },
+        )
+
+    def _meter(
+        self, turn: Turn, usage: Usage | None, latency_ms: float, *, estimate: int = 0
+    ) -> None:
         """转发出去的一次补全记进用量账本（见模块说明）：角色 proxy；上游没报用量（usage 是
         None）时记 proxy-unmetered 的一行，token 数与成本都是 0。记不进去（账本被别的进程锁着
-        等）只记一条警告：回答已经付过钱，照样返回、照样写回。"""
+        等）只记一条警告：回答已经付过钱，照样返回、照样写回。令牌有每日预算（turn.key）时另外
+        按令牌累计输入加输出的 token 数：先记在这个进程里，再记进账本的 key_usage；没有用量时
+        加 estimate（调用方停下的流的估计数，别的是 0）。"""
         if turn.spec is None:
             return
+        if turn.key is not None:
+            tokens = usage.input_tokens + usage.output_tokens if usage is not None else estimate
+            day = _now().date().isoformat()
+            with self._lock:
+                for stale in [k for k in self._spent if k[1] != day]:  # 昨天的不用留
+                    del self._spent[stale]
+                self._spent[(turn.key, day)] = self._spent.get((turn.key, day), 0) + tokens
+            try:
+                self.system.ledger.add_key_usage(turn.key, day, tokens, unmetered=usage is None)
+            except Exception as exc:
+                logger.warning(
+                    "令牌 %s 的这一次用量没有记进账本（这个进程里照常数着）：%s: %s",
+                    turn.key,
+                    type(exc).__name__,
+                    exc,
+                )
         try:
             self.system.llm.account(
                 "proxy" if usage is not None else "proxy-unmetered",
@@ -931,6 +1248,10 @@ class MemoryProxy:
         （第九轮体检 P8；以前留在它上面，不声不响地丢了）。"""
         if turn.space is None or turn.run is None:
             return
+        if answer:
+            # 上游把一个字符的两半分在两块里、或者截在半个字符上：照原样存不进去，这一轮连同
+            # 用户的话一起丢掉（第十轮体检 Q2）。用户的话不动：_digest 与 _in_context 按原文比对
+            answer = _well_formed(answer)
         user = [_storable(turn.write_user)] if turn.write_user is not None else []
         answered = bool(answer and answer.strip())
         if not user and not answered:
@@ -940,19 +1261,22 @@ class MemoryProxy:
             epoch = self.system.db.turn_epoch(run.space)
             messages = list(user)
             if answered and turn.block and turn.epoch is not None and turn.epoch != epoch:
-                record_event(
-                    "proxy_write_dropped", space=run.space, reason="forgotten", part="answer"
+                self._note(turn.trace, "proxy_write_dropped", reason="forgotten", part="answer")
+                self._count_dropped()
+                logger.info(
+                    "CueMem did not store the answer of a request of proxy session %s: memories "
+                    "of its user were forgotten while it was in flight.",
+                    run.session_id,
                 )
             elif answered:
                 messages.append({"role": "assistant", "content": answer})
             if not messages:
                 return
             run.keep(Unsaved(messages, datetime.now(), epoch, payload_size(messages)))
-            self._save(run, final=run.ended)
-            self._trim(run)  # 写得进去时先写：只限写完之后还留着的
+            self._save(run, final=run.ended, trace=turn.trace)
+            self._trim(run, turn.trace)  # 写得进去时先写：只限写完之后还留着的
 
-    @staticmethod
-    def _trim(run: Run) -> None:
+    def _trim(self, run: Run, trace: Trace | None = None) -> None:
         """留着重试的写回超过 MAX_UNSAVED 次或 MAX_UNSAVED_BYTES 时丢掉最早的（调用方持有
         run.lock）。最新的这一次总留着：单个请求已经由 MAX_BODY_BYTES 限住。"""
         dropped: list[Unsaved] = []
@@ -961,7 +1285,8 @@ class MemoryProxy:
         ):
             dropped.append(run.unsaved[0])
             run.drop()
-            record_event("proxy_write_dropped", space=run.space, reason="backlog")
+            self._count_dropped()
+            self._note(trace, "proxy_write_dropped", reason="backlog")
         if dropped:
             logger.warning(
                 "CueMem could not store %d message(s) of proxy session %s for a long time and "
@@ -972,16 +1297,25 @@ class MemoryProxy:
                 MAX_UNSAVED_BYTES,
             )
 
-    def _save(self, run: Run, *, final: bool = False) -> None:
+    def _save(self, run: Run, *, final: bool = False, trace: Trace | None = None) -> None:
         """把这个会话还没写进去的写回按先后写进记忆，各用各自的时间（调用方持有 run.lock）。
         写回失败不影响已经返回给调用方的回答：重试有用的（worth_retrying）这一次与之后的都留着
-        （见 Run），final（会话要结束了）时丢掉；重试也没用的只丢这一次，接着写后面的。"""
+        （见 Run），final（会话要结束了）时丢掉；重试也没用的只丢这一次，接着写后面的。
+        留下来重试时记一条警告（一个会话留着的都写进去之前只记一次；以前要到丢掉时才有日志）。
+        trace：事件记在哪条 trace 上（请求的，或会话收尾的 proxy_close）。"""
         while run.unsaved:
             head = run.unsaved[0]
             if head.epoch != self.system.db.turn_epoch(run.space):
                 # 之后这个空间遗忘过发言（例如调用方删了这个用户的记忆）：这是遗忘之前说的话
-                record_event("proxy_write_dropped", space=run.space, reason="forgotten")
+                self._note(trace, "proxy_write_dropped", reason="forgotten")
+                logger.info(
+                    "CueMem did not store %d message(s) of proxy session %s: memories of its "
+                    "user were forgotten after they were said.",
+                    len(head.messages),
+                    run.session_id,
+                )
                 run.drop()
+                self._count_dropped()
                 continue
             try:
                 self.memory.add(
@@ -994,8 +1328,17 @@ class MemoryProxy:
             except Exception as exc:
                 keep = worth_retrying(exc) and not final
                 error = f"{type(exc).__name__}: {exc}"
-                record_event("proxy_write_failed", space=run.space, error=error, kept=keep)
+                self._note(trace, "proxy_write_failed", **error_fields(exc), kept=keep)
                 if keep:
+                    if not run.warned:
+                        run.warned = True
+                        logger.warning(
+                            "CueMem kept %d write-back(s) of proxy session %s and will retry "
+                            "them with the next request of the session (%s).",
+                            len(run.unsaved),
+                            run.session_id,
+                            error,
+                        )
                     return
                 lost = run.unsaved if worth_retrying(exc) else [head]
                 logger.warning(
@@ -1005,6 +1348,7 @@ class MemoryProxy:
                     run.session_id,
                     error,
                 )
+                self._count_dropped(len(lost))
                 run.drop(len(lost))
                 continue
             run.drop()
@@ -1022,13 +1366,24 @@ class _Relay(Iterator[bytes]):
 
     用量（MemoryProxy._meter）：流里最后一个带 usage 的块是这次补全的用量。读完与中途停下的
     都记（停下之前的输出也算钱），没见到 usage 的记成没计量的；上游中途出错的只有见到 usage
-    才记。
+    才记。有每日预算的令牌中途停下、还没见到 usage 的流按估计数算进预算（见模块说明：用量的块
+    在回答之后，不然读完回答就断开的调用方不花预算）。
+    drop_usage_chunk：include_usage 是代理替有每日预算的令牌加的（MemoryProxy.stream），
+    调用方没要：只有用量的那个块（choices 是空的）照常记，但不转给它，后面的空行也不转。
 
     写成类而不是生成器：还没开始读就 close() 的生成器不执行收尾，上游的连接一直占着。"""
 
     def __init__(
-        self, proxy: MemoryProxy, turn: Turn, response: httpx2.Response, started: float
+        self,
+        proxy: MemoryProxy,
+        turn: Turn,
+        response: httpx2.Response,
+        started: float,
+        *,
+        drop_usage_chunk: bool = False,
     ) -> None:
+        self._drop_usage = drop_usage_chunk
+        self._dropped = False  # 刚丢掉只有用量的块：它后面的空行也不转
         self._proxy = proxy
         self._turn = turn
         self._response = response
@@ -1050,12 +1405,18 @@ class _Relay(Iterator[bytes]):
         except BaseException:
             self._end("failed")
             raise
+        dropped, self._dropped = self._dropped, False
+        if dropped and not line:
+            return self.__next__()
         payload = line[5:].strip() if line.startswith("data:") else ""
         if payload and payload != "[DONE]":
             chunk = _sse_json(payload)
             self._error = self._error or bool(chunk.get("error"))
             self._pieces.append(_delta_text(chunk))
             self._usage = _usage(chunk) or self._usage
+            if self._drop_usage and chunk.get("choices") == [] and "usage" in chunk:
+                self._dropped = True
+                return self.__next__()
         return (line + "\n").encode()
 
     def close(self) -> None:
@@ -1071,15 +1432,18 @@ class _Relay(Iterator[bytes]):
         self._ended = ended
         try:
             self._response.close()
+            answer = "".join(self._pieces)
             if ended != "failed" or self._usage is not None:
                 latency_ms = (time.perf_counter() - self._started) * 1000
-                self._proxy._meter(self._turn, self._usage, latency_ms)
-            answer = "".join(self._pieces)
+                rough = 0
+                if ended == "stopped" and self._usage is None and self._turn.key is not None:
+                    rough = self._turn.rough + _rough_tokens(answer)
+                self._proxy._meter(self._turn, self._usage, latency_ms, estimate=rough)
             if ended == "done":
                 self._proxy._write_back(self._turn, answer)
                 return
-            record_event(
-                "proxy_stream_incomplete", space=self._turn.space, ended=ended, chars=len(answer)
+            self._proxy._note(
+                self._turn.trace, "proxy_stream_incomplete", ended=ended, chars=len(answer)
             )
             if ended == "stopped":
                 self._proxy._write_back(self._turn, None)
@@ -1280,6 +1644,42 @@ def _cap_output(upstream: dict[str, Any], spec: ModelSpec, cap: int) -> None:
         upstream[spec.max_tokens_param] = min((upstream[key] for key in given), default=cap)
 
 
+def _rough_tokens(value: Any) -> int:
+    """value（转发的请求体，或回答的文字）里的文字大约多少个 token：不是 ASCII 的字符一个算一个
+    （汉字大约如此），别的三个字符一个；data URL（图片本身）不按长度，算 IMAGE_TOKENS 个。只给
+    每日预算用（调用方停下、上游没来得及报用量的流），不进成本。"""
+    if isinstance(value, str):
+        if value.startswith("data:"):
+            return IMAGE_TOKENS
+        wide = sum(1 for ch in value if ch > "\x7f")
+        return wide + (len(value) - wide + 2) // 3
+    if isinstance(value, Mapping):
+        return sum(_rough_tokens(item) for item in value.values())
+    if isinstance(value, list | tuple):
+        return sum(_rough_tokens(item) for item in value)
+    return 0
+
+
+def _well_formed(text: str) -> str:
+    """写得成 UTF-8 的文字：分在两块里的一对代理项（"\\ud83d" + "\\ude00"）合成原来的那个字，
+    真正落单的半个换成 U+FFFD；其余原样。"""
+    if text.isascii():
+        return text
+    return text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+
+
+class _JSON(JSONResponse):
+    """JSONResponse，响应体里有落单的代理项（上游的回答截在半个字符上、请求里原样带回的字段）
+    时改用 \\uXXXX 转义（与 _ResponsesRelay._event 相同，JSON 的内容不变）：以前写不成 UTF-8，
+    调用方收到 500，而这次调用已经记了账。写得成 UTF-8 的响应体与 JSONResponse 逐字节相同。"""
+
+    def render(self, content: Any) -> bytes:
+        try:
+            return super().render(content)
+        except UnicodeEncodeError:
+            return json.dumps(content, allow_nan=False, separators=(",", ":")).encode()
+
+
 def _storable(message: dict[str, Any]) -> dict[str, Any]:
     """写回记忆的用户消息：图片只存请求里自带的 data URL，其余原样。
 
@@ -1291,9 +1691,27 @@ def _storable(message: dict[str, Any]) -> dict[str, Any]:
     kept = [
         block
         for block in content
-        if block.get("type") != "image_url" or _image_url(block).startswith("data:")
+        # 不是对象的块不存（转发时原样在，由上游判断）：留着的话这一次写回每次都写不进去
+        if isinstance(block, dict)
+        and (block.get("type") != "image_url" or _image_url(block).startswith("data:"))
     ]
     return {**message, "content": kept}
+
+
+def _last_user(messages: list[Any]) -> tuple[int, bool]:
+    """最后一句用户消息的位置（没有时 -1），与这次请求是不是这一轮的后续请求。
+
+    它之后只有系统消息（system、developer：有的聊天前端与框架每轮在末尾加一条提醒）或者什么都
+    没有时是新的一轮：写回这句用户消息，上一轮留着的证据块不再用，请求里没有之前的消息时开新的
+    会话。之后有别的消息（助手的工具调用、工具的结果、续写用的助手前缀，以及不认识的角色）时是
+    后续请求：只写回回答。第十轮体检 Q4：以前凡是不以用户消息结尾的都算后续请求，每轮在末尾加
+    提醒的调用方说的话从来不写进记忆、几段对话并成一个会话。没有用户消息时也算后续请求。"""
+    anchor = next(
+        (i for i in range(len(messages) - 1, -1, -1) if messages[i].get("role") == "user"), -1
+    )
+    if anchor < 0:
+        return -1, True
+    return anchor, any(m.get("role") not in ("system", "developer") for m in messages[anchor + 1 :])
 
 
 def _digest(message: dict[str, Any]) -> str:
@@ -1735,7 +2153,7 @@ def proxy_router(proxy: MemoryProxy, *, dependencies: list[Any] | None = None) -
             status, data, extra = proxy.complete(body, headers, who)
         except ProxyError as exc:
             return exc.response()
-        return JSONResponse(data, status, extra)
+        return _JSON(data, status, extra)
 
     @router.post("/v1/responses")
     def responses(body: Annotated[dict[str, Any], Depends(_body)], request: Request) -> Response:
@@ -1750,7 +2168,7 @@ def proxy_router(proxy: MemoryProxy, *, dependencies: list[Any] | None = None) -
             status, data, extra = proxy.respond(body, headers, who)
         except ProxyError as exc:
             return exc.response()
-        return JSONResponse(data, status, extra)
+        return _JSON(data, status, extra)
 
     @router.post("/v1/embeddings")
     def embeddings(body: Annotated[dict[str, Any], Depends(_body)]) -> Response:
@@ -1758,7 +2176,7 @@ def proxy_router(proxy: MemoryProxy, *, dependencies: list[Any] | None = None) -
             data, extra = proxy.embeddings(body)
         except ProxyError as exc:
             return exc.response()
-        return JSONResponse(data, 200, extra)
+        return _JSON(data, 200, extra)
 
     return router
 
@@ -1788,6 +2206,7 @@ def create_proxy_app(
     origin_hosts: Sequence[str] = (),
     allow_ip_hosts: bool = False,
     max_body_bytes: int = MAX_BODY_BYTES,
+    metrics: bool = False,
 ) -> FastAPI:
     """单独运行的记忆代理（cuemem proxy）。token 非空时要求 Authorization: Bearer <token>：
     OpenAI SDK 的 api_key 填这个令牌即可（上游的 Key 由 CueMem 的配置提供）。keys：另有限定作用域
@@ -1796,7 +2215,10 @@ def create_proxy_app(
     不接受别的网站发来的浏览器请求；allowed_hosts、origin_hosts、allow_ip_hosts 同
     api.app.create_app。
     max_body_bytes：请求体的上限（字节，超过时 413，见 api/limits.py），cuemem proxy 从环境变量
-    CUEMEM_MAX_BODY_BYTES 读。"""
+    CUEMEM_MAX_BODY_BYTES 读。
+    metrics：提供 GET /metrics（Prometheus 文本格式，只给管理令牌；默认不提供，见
+    api/metrics.py）。cuemem proxy --metrics 或 CUEMEM_METRICS=1。"""
+    from cuemem.api import metrics as metrics_
     from cuemem.api.app import (
         SWEEP_INTERVAL_S,
         _adopt_after,
@@ -1807,6 +2229,9 @@ def create_proxy_app(
     )
 
     stop = threading.Event()
+    registry = metrics_.for_system(proxy.system) if metrics else None
+    if registry is not None:
+        proxy.on_throttle = registry.throttled
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -1815,6 +2240,8 @@ def create_proxy_app(
         # 过期的 trace、过期的记忆
         adopt = _adopt_after(proxy.system, proxy.idle_s)
         jobs = _sweep_jobs(proxy.system, proxy.close_idle, adopt)
+        if registry is not None:  # 排在最后：数据库的锁被占着时不耽误前面的
+            jobs.append(metrics_.refresh_stats(proxy.system, registry))
         threading.Thread(
             target=_sweep,
             args=(stop, SWEEP_INTERVAL_S, *jobs),
@@ -1838,9 +2265,31 @@ def create_proxy_app(
     )
     add_docs(app)
 
+    # 根路径以前是 404，而启动时写出的地址（…/v1）也是 404：打开它的人看不出服务在不在（第十轮
+    # 体检 Q9）。不鉴权，同 /health
+    @app.get("/", include_in_schema=False)
+    async def index(request: Request) -> dict[str, Any]:
+        root = str(request.scope.get("root_path", "")).rstrip("/")
+        return {
+            "name": "cuemem memory proxy",
+            "version": __version__,
+            "base_url": root + "/v1",
+            "models": root + "/v1/models",
+            "docs": root + "/docs",
+            "health": root + "/health",
+            "ready": root + "/ready",
+        }
+
     @app.get("/health")  # async：不排在默认线程池后面（open_runs 只拿一下锁）
     async def health() -> dict[str, Any]:
-        return {"ok": True, "version": __version__, "open_runs": proxy.open_runs()}
+        waiting, dropped = proxy.write_backs()
+        return {
+            "ok": True,
+            "version": __version__,
+            "open_runs": proxy.open_runs(),
+            "write_backs_waiting": waiting,
+            "write_backs_dropped": dropped,
+        }
 
     ready_limiter = anyio.CapacityLimiter(2)
 
@@ -1850,6 +2299,18 @@ def create_proxy_app(
 
     keys = keys if keys is not None else Keys.from_token(token)
     app.include_router(proxy_router(proxy, dependencies=guard(keys)))
+    if registry is not None:
+
+        def live() -> dict[str, float]:  # /metrics 里当场从内存读的几项
+            waiting, dropped = proxy.write_backs()
+            return {
+                "cuemem_open_runs": proxy.open_runs(),
+                "cuemem_write_backs_waiting": waiting,
+                "cuemem_write_backs_dropped_total": dropped,
+                **metrics_.worker_alive(proxy.system),
+            }
+
+        metrics_.add_route(app, registry, keys, live)
     _guard(
         app,
         allowed_hosts,
@@ -1857,5 +2318,8 @@ def create_proxy_app(
         max_body_bytes=max_body_bytes,
         keys=keys,
         allow_ip_hosts=allow_ip_hosts,
+        on_throttle=registry.throttled if registry is not None else None,
     )
+    if registry is not None:  # 最后装：在最外层
+        metrics_.install(app, registry)
     return app

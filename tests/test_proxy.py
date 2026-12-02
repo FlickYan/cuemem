@@ -17,6 +17,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import anyio
+import fakes
 import httpx2
 import numpy as np
 import pytest
@@ -38,9 +39,11 @@ from scripted import ScriptedModel
 from test_sdk import where_i_live
 from test_store import small_open_file_limit
 
-from cuemem import Memory
+from cuemem import Memory, __version__
 from cuemem.api import proxy as proxy_module
+from cuemem.api.auth import Keys, Principal
 from cuemem.api.proxy import (
+    _SESSION_ID,
     MemoryProxy,
     ProxyError,
     _answer_text,
@@ -62,7 +65,7 @@ from cuemem.evidence import recall_evidence
 from cuemem.llm.ledger import chat_cost
 from cuemem.llm.types import Usage
 from cuemem.memory import MemorySystem
-from cuemem.sdk import space_for
+from cuemem.sdk import MAX_ID_CHARS, space_for
 from cuemem.store.vector import reserved_files
 from cuemem.write.consolidate import Consolidator
 from cuemem.write.online import worth_retrying
@@ -131,6 +134,21 @@ def chat(
     messages = [SYSTEM, *(history or []), {"role": "user", "content": text}]
     body = {"model": "qwen3.8-flash", "messages": messages}
     return client.post("/v1/chat/completions", json={**body, **extra}, headers=headers)
+
+
+def trace_lines(system: MemorySystem, *names: str) -> list[dict[str, Any]]:
+    """trace 文件里这些名字的行（默认是记忆代理自己的 proxy 与 proxy_close），按写入的先后。"""
+    return fakes.trace_lines(system.settings.paths.traces, *(names or ("proxy", "proxy_close")))
+
+
+def proxy_events(system: MemorySystem, kind: str) -> list[dict[str, Any]]:
+    """记忆代理写进 trace 的 kind 事件（去掉时间），按先后。"""
+    return [
+        {k: v for k, v in event.items() if k not in ("kind", "t_ms")}
+        for record in trace_lines(system)
+        for event in record["events"]
+        if event["kind"] == kind
+    ]
 
 
 def test_remembers_across_sessions(
@@ -250,6 +268,41 @@ def test_sessions_left_open_by_a_crash_are_adopted(
         assert system.adopt_open("alice") == 0  # 接手过的会话不再有标记
 
 
+def test_session_names_in_the_header_map_to_distinct_sessions(
+    proxy: MemoryProxy, system: MemorySystem, upstream: Upstream
+) -> None:
+    """第十轮体检 Q8：X-CueMem-Session 里不是 ASCII 的字符以前全换成 _、80 个字符之后的截掉，
+    '订单一' 与 '订单二' 都成了 '___'，两段对话并进同一个会话。现在这样的名字带上哈希后缀；原样
+    的 UTF-8（Starlette 按 Latin-1 解出来的样子）与 utf-8''<百分号编码> 是同一个会话；不超过 80
+    个字符的 ASCII 名字的 ID 不变。"""
+
+    def session(name: str) -> str:
+        body = {"model": "qwen3.8-flash", "messages": [SYSTEM, {"role": "user", "content": "hi"}]}
+        used = proxy.complete({**body, "user": "alice"}, {"x-cuemem-session": name})[2]
+        assert _SESSION_ID.fullmatch(used["X-CueMem-Session"]) is None  # 没有要换掉的字符
+        assert 1 <= len(used["X-CueMem-Session"]) <= 80
+        return str(used["X-CueMem-Session"])
+
+    for name, same in (("s1", "s1"), ("my session", "my_session"), ("a" * 80, "a" * 80)):
+        assert session(name) == same
+    unchanged = system.open_sessions("alice")
+    assert unchanged == {"s1", "my_session", "a" * 80}
+
+    one, two = session("订单一"), session("订单二")
+    assert one != two and one.startswith("___-") and session("订单一") == one
+    wire = [name.encode().decode("latin-1") for name in ("订单一", "订单二")]  # HTTP 上收到的
+    assert [session(name) for name in wire] == [one, two]
+    assert session("utf-8''%E8%AE%A2%E5%8D%95%E4%B8%80") == one
+    long = [session("a" * 80 + "X"), session("a" * 80 + "Y")]
+    assert len(set(long)) == 2 and all(name.startswith("a" * 64 + "-") for name in long)
+    assert session("utf-8''%zz") != session("utf-8''%zy")  # 写错的值：照原样算，不回 400
+    assert system.open_sessions("alice") - unchanged == {one, two, *long} | {
+        session("utf-8''%zz"),
+        session("utf-8''%zy"),
+    }
+    assert [t.text for t in system.db.get_turns("alice", one) if t.role == "user"] == ["hi"] * 4
+
+
 def red_png_url() -> str:
     buffer = io.BytesIO()
     Image.new("RGB", (8, 8), "red").save(buffer, format="PNG")
@@ -289,16 +342,16 @@ def test_an_answer_built_on_memory_forgotten_meanwhile_is_not_written_back(
     clock: Clock,
     fake_api: FakeAPI,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
     stream: bool,
 ) -> None:
     """等上游回答的时候别的调用方删了注入的那条记忆（DELETE /api/v1/memories/{id}）：回答是照
     被删的记忆写的，以前照样写回日志，下次抽取时被删的事实又长了回来（D-068 记下的剩余限制；
     以前写回时才记遗忘次数）。现在想起之前记下，写回时变了就不写回答、记一个 proxy_write_dropped
-    事件；用户的话照写（它不是从记忆来的）。流式与非流式一样。"""
-    events: list[tuple[str, dict[str, Any]]] = []
-    monkeypatch.setattr(
-        "cuemem.api.proxy.record_event", lambda kind, **data: events.append((kind, data))
-    )
+    事件；用户的话照写（它不是从记忆来的）。流式与非流式一样。
+
+    第十轮体检 Q13：这个事件真的写进了 trace（名字 proxy 的一行，属性里有空间与会话；以前记在
+    没有打开的 trace 上，哪里也没有），日志里另有一条 INFO；行里没有提问与回答的原文。"""
     chat(client, "I live in Berlin", user="alice")
     clock.now += 31 * 60
     proxy.close_idle()
@@ -318,13 +371,26 @@ def test_an_answer_built_on_memory_forgotten_meanwhile_is_not_written_back(
         return "You live in Berlin, so a warm coat."
 
     fake_api.chat_replies = [reply]
-    response = chat(client, "What coat do I need?", user="alice", stream=stream)
+    with caplog.at_level(logging.INFO, logger="cuemem.api.proxy"):
+        response = chat(client, "What coat do I need?", user="alice", stream=stream)
     assert response.status_code == 200 and "Berlin" in response.text  # 调用方照样拿到回答
     assert injected == [True]
     turns = system.db.get_turns("alice")
     assert [(t.role, t.text) for t in turns] == [("user", "What coat do I need?")]
-    dropped = [data for kind, data in events if kind == "proxy_write_dropped"]
-    assert dropped == [{"space": "alice", "reason": "forgotten", "part": "answer"}]
+    assert proxy_events(system, "proxy_write_dropped") == [
+        {"reason": "forgotten", "part": "answer"}
+    ]
+    [line] = trace_lines(system)
+    assert line["name"] == "proxy" and line["attrs"] == {
+        "space": "alice",
+        "session": response.headers["x-cuemem-session"],
+        "stream": stream,
+        "level": "L1",
+        "recalled": int(response.headers["x-cuemem-recalled"]),
+        "model": "qwen3.8-flash",
+    }
+    assert "coat" not in json.dumps(line) and "Berlin" not in json.dumps(line)
+    assert sum("did not store the answer" in r.getMessage() for r in caplog.records) == 1
 
     fake_api.chat_replies = [upstream]  # 之后没有遗忘：回答照常写回
     history = [{"role": "user", "content": "What coat do I need?"}]
@@ -641,6 +707,104 @@ def test_without_a_user_requests_pass_through(
     assert system.db.list_spaces() == []
 
 
+def test_ids_longer_than_the_limit_are_refused(
+    client: TestClient, proxy: MemoryProxy, system: MemorySystem, upstream: Upstream
+) -> None:
+    """第十轮体检 Q7：用户与 Agent 的 ID 最多 MAX_ID_CHARS（256）个字符，请求体的 user 与两个
+    请求头都一样：更长的 400，不建空间、不开会话、不转发。以前不限：ID 写在每句发言、每个向量
+    上，一个 1 MiB 的 user 每个请求让数据库长 16 到 30 MB，proxy._adopted 里也留一份。"""
+    long = "u" * (MAX_ID_CHARS + 1)
+    refused = [
+        chat(client, "hello there", user=long),
+        chat(client, "hello there", headers={"X-CueMem-User": long}),
+        chat(client, "hello there", user="alice", headers={"X-CueMem-Agent": long}),
+        chat(client, "hello there", user=long, stream=True),
+        client.post("/v1/responses", json={"model": "qwen3.8-flash", "input": "hi", "user": long}),
+    ]
+    for response in refused:
+        assert response.status_code == 400, response.text
+        error = response.json()["error"]
+        assert error["type"] == "invalid_request_error" and error["param"] == "user"
+        assert "at most 256 characters (got 257)" in error["message"]
+        assert long not in error["message"]
+    assert system.db.space_ids() == [] and proxy._adopted == set()
+    assert upstream.proxied == [] and proxy.open_runs() == 0
+
+    fits = "u" * MAX_ID_CHARS
+    ok = chat(client, "hello there", user=fits, headers={"X-CueMem-Agent": "a" * MAX_ID_CHARS})
+    assert ok.status_code == 200
+    assert system.db.space_ids() == [space_for(fits, "a" * MAX_ID_CHARS)]
+
+
+@pytest.mark.parametrize("user", [42, {"id": "alice"}, ["alice"], 1.5])
+def test_a_user_that_is_not_a_string_is_a_400(
+    client: TestClient, proxy: MemoryProxy, system: MemorySystem, upstream: Upstream, user: Any
+) -> None:
+    """不鉴权（或管理令牌）时 user 不是字符串：400。以前 space_for 的 ValueError 没人接，500。"""
+    refused = chat(client, "hello there", user=user)
+    assert refused.status_code == 400, refused.text
+    error = refused.json()["error"]
+    assert error["param"] == "user" and "must be a string" in error["message"]
+    assert upstream.proxied == [] and system.db.space_ids() == []
+
+
+@pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/responses"])
+def test_a_user_with_an_unpaired_surrogate_is_a_400(
+    client: TestClient, proxy: MemoryProxy, system: MemorySystem, upstream: Upstream, path: str
+) -> None:
+    """第十轮复审（Q7）：user 是字符串、但有落单的代理项（JSON 里的 \\ud83d）时编不成 UTF-8：
+    400。以前 space_for 放行，查向量库的余量时算空间的散列才 UnicodeEncodeError，500。"""
+    body: dict[str, Any] = {"model": "qwen3.8-flash", "user": "bo\ud83d"}
+    if path == "/v1/responses":
+        body["input"] = "hello there"
+    else:
+        body["messages"] = [{"role": "user", "content": "hello there"}]
+    raw = json.dumps(body)  # ensure_ascii：请求体里是 \ud83d 的转义
+    assert "\\ud83d" in raw
+    refused = client.post(path, content=raw, headers={"Content-Type": "application/json"})
+    assert refused.status_code == 400, refused.text
+    error = refused.json()["error"]
+    assert error["param"] == "user" and "well-formed Unicode" in error["message"]
+    assert upstream.proxied == [] and system.db.space_ids() == [] and proxy.open_runs() == 0
+
+
+@pytest.mark.parametrize("messages", [["hi"], "hi", {"role": "user"}, [SYSTEM, None]])
+def test_messages_of_the_wrong_shape_are_a_400(
+    client: TestClient, proxy: MemoryProxy, system: MemorySystem, upstream: Upstream, messages: Any
+) -> None:
+    """带着用户的请求里 messages 不是消息对象的列表：400（以前 AttributeError，500）。没有用户
+    的请求照旧原样转发，由上游判断。"""
+    body = {"model": "qwen3.8-flash", "messages": messages}
+    refused = client.post("/v1/chat/completions", json={**body, "user": "alice"})
+    assert refused.status_code == 400, refused.text
+    error = refused.json()["error"]
+    assert (error["type"], error["param"]) == ("invalid_request_error", "messages")
+    assert upstream.proxied == [] and system.db.space_ids() == [] and proxy.open_runs() == 0
+    # 没有用户：原样转发（这里的假上游照常回答）
+    if isinstance(messages, list) and isinstance(messages[0], dict):
+        assert client.post("/v1/chat/completions", json=body).status_code == 200
+
+
+@pytest.mark.parametrize(
+    "content",
+    [["x"], [{"type": "text", "text": 5}], [None, {"type": "text", "text": "I live in Berlin"}]],
+)
+def test_content_parts_of_the_wrong_shape_are_left_to_the_upstream(
+    client: TestClient, proxy: MemoryProxy, system: MemorySystem, upstream: Upstream, content: Any
+) -> None:
+    """内容块形状不对（不是对象、text 不是字符串）的请求照常转发、由上游判断：以前在读它的文字
+    时 AttributeError / TypeError，500。这一轮写不进记忆时只丢这一次写回。"""
+    sent = chat(client, content, user="alice")
+    assert sent.status_code == 200, sent.text
+    assert upstream.proxied[-1]["messages"][-1]["content"] == content  # 原样转发
+    again = chat(client, "and now?", [{"role": "user", "content": content}], user="alice")
+    assert again.status_code == 200, again.text
+    (run,) = proxy._runs.values()
+    assert run.busy == 0 and run.unsaved == []
+    said = [t.text for t in system.db.get_turns("alice") if t.role == "user"]
+    assert said[-1] == "and now?" and len(said) <= 2  # 形状对的那一块（如果有）照常写进去
+
+
 def test_upstream_errors_are_returned_and_not_remembered(
     client: TestClient, system: MemorySystem, upstream: Upstream
 ) -> None:
@@ -892,10 +1056,6 @@ def test_write_backs_kept_during_an_outage_are_capped(
     """第七轮体检 P14：故障期间一个会话留着重试的写回最多 MAX_UNSAVED 次：超出时丢掉最早的，
     记 proxy_write_dropped（reason=backlog）与一条警告。以前一直留着，长时间故障而调用方一直
     在说话时内存一直长（每次请求可以有 64 MiB 的图片），最后服务被杀、留着的全丢。"""
-    events: list[tuple[str, dict[str, Any]]] = []
-    monkeypatch.setattr(
-        "cuemem.api.proxy.record_event", lambda kind, **data: events.append((kind, data))
-    )
     monkeypatch.setattr("cuemem.api.proxy.MAX_UNSAVED", 3)
     outage = Outage(system, monkeypatch)
     session = {"X-CueMem-Session": "s1"}
@@ -905,8 +1065,8 @@ def test_write_backs_kept_during_an_outage_are_capped(
     [run] = proxy._runs.values()
     assert [u.messages[0]["content"] for u in run.unsaved] == ["note 2", "note 3", "note 4"]
     assert run.unsaved_bytes == sum(u.size for u in run.unsaved) > 0
-    backlog = [d for kind, d in events if kind == "proxy_write_dropped"]
-    assert backlog == [{"space": "alice", "reason": "backlog"}] * 2
+    assert proxy_events(system, "proxy_write_dropped") == [{"reason": "backlog"}] * 2
+    assert {line["attrs"]["space"] for line in trace_lines(system)} == {"alice"}
     warned = [r.getMessage() for r in caplog.records if "for a long time" in r.getMessage()]
     assert len(warned) == 2 and "store 2 message(s) of proxy session s1" in warned[0]
 
@@ -1078,6 +1238,127 @@ def test_parked_proxy_sessions_beyond_the_limit_are_ended(
     assert sorted(j["session_id"] for j in system.db.get_jobs("alice")) == ["s1", "s2", "s3"]
 
 
+def ended_by(system: MemorySystem, monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str]]:
+    """记下交给抽取的会话（空间，会话 ID），按先后。"""
+    ended: list[tuple[str, str]] = []
+    close = system.close_session
+
+    def spy(space_id: str, session_id: str) -> Any:
+        ended.append((space_id, session_id))
+        return close(space_id, session_id)
+
+    monkeypatch.setattr(system, "close_session", spy)
+    return ended
+
+
+def test_parked_sessions_of_another_user_are_not_ended(
+    client: TestClient,
+    proxy: MemoryProxy,
+    system: MemorySystem,
+    upstream: Upstream,
+    clock: Clock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """第十轮体检 Q6：停放的会话超过 PARKED_KEPT 个时结束的是停放得最多的那个用户最早停放的。
+    以前是整个进程最早停放的：mallory 不停地换会话名，victim 停放的会话就一个个被结束、交给
+    抽取（她回来接着写时整个空间重放）。"""
+    monkeypatch.setattr(proxy_module, "PARKED_KEPT", 8)
+    proxy.max_open_runs = 2
+    ended = ended_by(system, monkeypatch)
+    for i in range(4):
+        clock.now = float(i)
+        headers = {"X-CueMem-Session": f"v{i + 1}"}
+        assert chat(client, f"note {i}", user="victim", headers=headers).is_success
+    assert list(proxy._parked) == [("victim", "v1"), ("victim", "v2")]
+    for i in range(12):
+        clock.now = 10.0 + i
+        headers = {"X-CueMem-Session": f"m{i}"}
+        assert chat(client, f"spam {i}", user="mallory", headers=headers).is_success
+    assert ("victim", "v1") in proxy._parked and ("victim", "v2") in proxy._parked
+    assert system.db.get_jobs("victim") == []
+    assert ended == [("mallory", m) for m in ("m0", "m1", "m2", "m3")]
+    assert proxy.parked_runs() == 8
+    assert system.open_sessions("victim") == {"v1", "v2", "v3", "v4"}
+
+
+def test_a_full_parked_set_does_not_end_a_small_users_sessions(
+    client: TestClient,
+    proxy: MemoryProxy,
+    system: MemorySystem,
+    upstream: Upstream,
+    clock: Clock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """mallory 先把停放的名额占满，之后 victim 停放一个会话：结束的是 mallory 最早的那个，不是
+    victim 刚停放的（“只结束自己最早的”那种改法在这里不行）；victim 停放得最多之后才轮到她。"""
+    monkeypatch.setattr(proxy_module, "PARKED_KEPT", 8)
+    proxy.max_open_runs = 2
+    ended = ended_by(system, monkeypatch)
+    for i in range(10):
+        clock.now = float(i)
+        headers = {"X-CueMem-Session": f"m{i}"}
+        assert chat(client, f"spam {i}", user="mallory", headers=headers).is_success
+    assert proxy.parked_runs() == 8 and ended == []
+    for i in range(3):
+        clock.now = 20.0 + i
+        headers = {"X-CueMem-Session": f"v{i + 1}"}
+        assert chat(client, f"note {i}", user="victim", headers=headers).is_success
+    assert ("victim", "v1") in proxy._parked and ended == [("mallory", "m0")]
+    assert system.db.get_jobs("victim") == []
+
+    for i in range(3, 12):
+        clock.now = 30.0 + i
+        headers = {"X-CueMem-Session": f"v{i + 1}"}
+        assert chat(client, f"note {i}", user="victim", headers=headers).is_success
+    # victim 再停放 9 个：先结束 mallory 的；victim 停放得比她多之后结束的是 victim 自己最早的
+    assert ended == [("mallory", f"m{i}") for i in range(4)] + [
+        ("victim", f"v{i}") for i in range(1, 7)
+    ]
+    held = [space for space, _ in proxy._parked]
+    assert (held.count("victim"), held.count("mallory")) == (4, 4)
+
+
+def test_parked_sessions_are_counted_per_key_not_per_space(
+    proxy: MemoryProxy,
+    system: MemorySystem,
+    upstream: Upstream,
+    clock: Clock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """第十轮复审（Q6）：停放的会话算在开它的令牌头上。用户写成通配的令牌把停放的会话摊在
+    许多空间里、每个空间一个：以前按空间数，最多的是只有三个停放会话的 victim，她的会话被别的
+    令牌的请求一个个结束。管理令牌、不鉴权时照旧按空间数（前面两条测试）。"""
+    keys = Keys.parse(
+        "keys:\n"
+        "  - {name: tenant, token: tenant-token-0123456789, scopes: [{user: '*'}]}\n"
+        "  - {name: solo, token: solo-token-0123456789abc, scopes: [{user: victim}]}\n"
+    )
+    tenant, solo = keys.resolve("tenant-token-0123456789"), keys.resolve("solo-token-0123456789abc")
+    assert tenant is not None and solo is not None
+    monkeypatch.setattr(proxy_module, "PARKED_KEPT", 8)
+    proxy.max_open_runs = 2
+    ended = ended_by(system, monkeypatch)
+
+    def say(principal: Principal, user: str, session: str) -> None:
+        clock.now += 1.0
+        body = {"model": "qwen3.8-flash", "user": user}
+        body["messages"] = [{"role": "user", "content": f"note {session}"}]
+        assert proxy.complete(body, {"x-cuemem-session": session}, principal)[0] == 200
+
+    for i in range(5):
+        say(solo, "victim", f"v{i}")
+    assert list(proxy._parked) == [("victim", "v0"), ("victim", "v1"), ("victim", "v2")]
+    for space in range(8):  # 每个空间三个会话：停放一个
+        for i in range(3):
+            say(tenant, f"m{space}", f"s{i}")
+    assert ended == [("m0", "s0"), ("m1", "s0"), ("m2", "s0")]  # 以前是 victim 的 v0、v1……
+    assert [k for k in proxy._parked if k[0] == "victim"] == [("victim", f"v{i}") for i in range(3)]
+    assert system.db.get_jobs("victim") == [] and proxy.parked_runs() == 8
+    # 停放的会话换了令牌接着用：名额跟着算到那个令牌头上
+    say(tenant, "victim", "v0")
+    assert proxy._runs[("victim", "v0")].holder == ("key", "tenant")
+
+
 def test_a_parked_implicit_session_keeps_its_id(
     client: TestClient, proxy: MemoryProxy, system: MemorySystem, upstream: Upstream, clock: Clock
 ) -> None:
@@ -1157,12 +1438,12 @@ def test_a_session_that_is_writing_back_is_not_ended_to_make_room(
     s1, s2 = proxy._runs[("alice", "s1")], proxy._runs[("alice", "s2")]
     with s1.lock:  # s1 最久没有请求，但正在写回
         with proxy._lock:
-            assert proxy._make_room("alice") is None
+            assert proxy._make_room("alice", ("space", "alice")) is None
         assert list(proxy._parked) == [("alice", "s2")]  # 停放的是 s2（第八轮体检 P1）
         proxy._parked.clear()
         proxy._runs[("alice", "s2")] = s2  # 放回去：只看选了哪个
         with s2.lock, proxy._lock, pytest.raises(ProxyError) as refused:
-            proxy._make_room("alice")
+            proxy._make_room("alice", ("space", "alice"))
     assert refused.value.status == 429
     assert sorted(sid for _, sid in proxy._runs) == ["s1", "s2"]
 
@@ -1414,10 +1695,6 @@ def test_a_write_back_after_its_session_ended_is_not_dropped_silently(
     close_all 同样），它的写回之后才到：照常写一次，写不进去时不再留着（已经没有人会再写这个
     Run），丢掉并警告、记 proxy_write_failed kept=False。以前留在结束了的 Run 上：没有警告，
     这一轮不声不响地丢了。写得进去时照常写。"""
-    events: list[tuple[str, dict[str, Any]]] = []
-    monkeypatch.setattr(
-        "cuemem.api.proxy.record_event", lambda kind, **data: events.append((kind, data))
-    )
     outage = Outage(system, monkeypatch)
     outage.status = None
 
@@ -1431,8 +1708,10 @@ def test_a_write_back_after_its_session_ended_is_not_dropped_silently(
     session = headers["X-CueMem-Session"]
     assert status == 200 and proxy._runs[("alice", None)].session_id != session
     assert system.db.get_turns("alice", session) == []
-    failed = [data for kind, data in events if kind == "proxy_write_failed"]
-    assert [(d["space"], d["kept"]) for d in failed] == [("alice", False)]
+    assert proxy_events(system, "proxy_write_failed") == [
+        {"error": "EmbeddingAPIError", "status": 503, "kept": False}
+    ]
+    assert [line["attrs"]["session"] for line in trace_lines(system)] == [session]
     warned = [r.getMessage() for r in caplog.records]
     assert len(warned) == 1
     assert f"could not store 2 message(s) of proxy session {session} and dropped" in warned[0]
@@ -1773,9 +2052,10 @@ def test_memory_goes_into_the_user_message_when_a_system_message_follows_it(
     client: TestClient, proxy: MemoryProxy, system: MemorySystem, upstream: Upstream, clock: Clock
 ) -> None:
     """用户消息之后还有一条系统消息（有的框架每轮在末尾加提醒）：以前这样的请求不想起；现在
-    证据块放进最后一句用户消息，不是最后一条消息。只写回回答（与工具调用的后续请求相同）。"""
+    证据块放进最后一句用户消息，不是最后一条消息。它是新的一轮：用户的话与回答都写回（第十轮
+    体检 Q4；第九轮只写回回答）。"""
     berlin_is_remembered(client, proxy, system, clock)
-    reminder = {"role": "system", "content": "Answer in one sentence."}
+    reminder = REMINDER
     messages = [SYSTEM, {"role": "user", "content": "Where do I live?"}, reminder]
     body = {"model": "qwen3.8-flash", "messages": messages, "user": "alice"}
     response = client.post("/v1/chat/completions", json=body)
@@ -1785,7 +2065,184 @@ def test_memory_goes_into_the_user_message_when_a_system_message_follows_it(
     assert sent[1]["content"].startswith("<memory>\n") and "Berlin" in sent[1]["content"]
     assert sent[1]["content"].endswith("</memory>\n\nWhere do I live?")
     turns = system.db.get_turns("alice", response.headers["x-cuemem-session"])
-    assert [(t.role, t.text) for t in turns] == [("assistant", "Happy to help, Alice!")]
+    assert [(t.role, t.text) for t in turns] == [
+        ("user", "Where do I live?"),
+        ("assistant", "Happy to help, Alice!"),
+    ]
+
+
+# ---------- 用户消息之后只有系统消息的请求是新的一轮（第十轮体检 Q4） ----------
+
+REMINDER = {"role": "system", "content": "Answer in one sentence."}
+
+
+def post(client: TestClient, messages: list[dict[str, Any]], **headers: str) -> Any:
+    body = {"model": "qwen3.8-flash", "messages": messages, "user": "alice", "tools": TOOLS}
+    return client.post("/v1/chat/completions", json=body, headers=headers)
+
+
+@pytest.mark.parametrize("role", ["system", "developer"])
+def test_a_client_that_ends_every_request_with_a_reminder_is_remembered(
+    client: TestClient, system: MemorySystem, upstream: Upstream, role: str
+) -> None:
+    """每一轮都在用户消息之后加一条系统消息的调用方：以前每个请求都算工具调用的后续请求，用户
+    说的话一句也不写进记忆（只有回答），之后什么也抽取不出来。"""
+    reminder = {**REMINDER, "role": role}
+    said = ["I live in Berlin", "My cat is called Momo", "I am allergic to peanuts"]
+    history: list[dict[str, Any]] = [SYSTEM]
+    sessions = set()
+    for text in said:
+        history.append({"role": "user", "content": text})
+        response = post(client, [*history, reminder])
+        assert response.status_code == 200
+        assert upstream.proxied[-1]["messages"] == [*history, reminder]  # 还没有记忆：原样转发
+        sessions.add(response.headers["x-cuemem-session"])
+        history.append({"role": "assistant", "content": "Happy to help, Alice!"})
+    [session] = sessions  # 请求里有之前的消息：还是这段对话
+    turns = [(t.role, t.text) for t in system.db.get_turns("alice", session)]
+    assert turns == [
+        pair for text in said for pair in (("user", text), ("assistant", history[-1]["content"]))
+    ]
+
+
+def test_a_new_conversation_ending_with_a_reminder_starts_a_new_session(
+    client: TestClient, proxy: MemoryProxy, system: MemorySystem, upstream: Upstream
+) -> None:
+    """请求里没有之前的消息、末尾有一条系统消息：与以用户消息结尾的相同，开新的会话、上一段交给
+    抽取。以前当前这句用户消息被算成“之前的消息”，几段对话全并进上一个会话。"""
+    first = chat(client, "I live in Berlin", user="alice").headers["x-cuemem-session"]
+    second = post(client, [SYSTEM, {"role": "user", "content": "three"}, REMINDER])
+    third = post(client, [SYSTEM, {"role": "user", "content": "four"}, REMINDER])
+    ids = [first, second.headers["x-cuemem-session"], third.headers["x-cuemem-session"]]
+    assert len(set(ids)) == 3
+    assert proxy.open_runs() == 1 and system.open_sessions("alice") == {ids[2]}
+    # 上一段的原话已经不在请求里，可以被想起来；这一轮自己的话不算
+    assert "I live in Berlin" in upstream.proxied[-2]["messages"][1]["content"]
+    assert [(t.role, t.text) for t in system.db.get_turns("alice", ids[1])] == [
+        ("user", "three"),
+        ("assistant", "Happy to help, Alice!"),
+    ]
+
+
+def test_a_repeated_question_ending_with_a_reminder_recalls_again(
+    client: TestClient,
+    proxy: MemoryProxy,
+    system: MemorySystem,
+    upstream: Upstream,
+    clock: Clock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """同一个会话里隔了一轮又问了同样的话，每个请求末尾都有系统消息：是新的一轮，重新想起。
+    以前算后续请求，再用上一轮留着的证据块（D-076 说新的一轮不再用，只对以用户消息结尾的请求
+    成立）：期间记下的新住址不在里面。"""
+    berlin_is_remembered(client, proxy, system, clock)
+    session = {"X-CueMem-Session": "s1"}
+    ask = {"role": "user", "content": "Where do I live?"}
+    assert post(client, [SYSTEM, ask, REMINDER], **session).status_code == 200
+    block = upstream.proxied[-1]["messages"][1]["content"]
+    assert "Berlin" in block and "Paris" not in block
+    Memory.from_system(system).add("I moved to Paris", user_id="alice", wait=True)  # 另一段对话
+    queries = count_retrievals(system, monkeypatch)
+    answer = {"role": "assistant", "content": "Happy to help, Alice!"}
+    second = post(client, [SYSTEM, ask, answer, ask, REMINDER], **session)
+    assert second.status_code == 200 and queries == ["Where do I live?"]
+    sent = upstream.proxied[-1]["messages"]
+    assert [has_memory(m) for m in sent] == [False, False, False, True, False]
+    assert "Paris" in sent[3]["content"] and sent[3]["content"] != block
+
+
+@pytest.mark.parametrize("reminded", [False, True])
+def test_a_tool_follow_up_ending_with_a_reminder_reuses_the_block(
+    client: TestClient,
+    proxy: MemoryProxy,
+    system: MemorySystem,
+    upstream: Upstream,
+    clock: Clock,
+    monkeypatch: pytest.MonkeyPatch,
+    reminded: bool,
+) -> None:
+    """真的工具循环、末尾又有系统消息：用户消息之后有助手与工具的消息，照旧是后续请求——再用
+    这一轮的证据块、不检索，只写回回答（与第九轮相同）。reminded：第一个请求末尾也有系统消息，
+    它是新的一轮，用户的话由它写回（以前不写）。"""
+    berlin_is_remembered(client, proxy, system, clock)
+    ask = {"role": "user", "content": ASK}
+    upstream.reply = CALLS_FIND
+    first = post(client, [SYSTEM, ask, *([REMINDER] if reminded else [])])
+    asked = upstream.proxied[-1]["messages"]
+    assert first.headers["x-cuemem-level"] == "L1" and has_memory(asked[1])
+    queries = count_retrievals(system, monkeypatch)
+    upstream.reply = "final"
+    for tail in ([TOOL_CALL, TOOL_RESULT, REMINDER], [REMINDER, TOOL_CALL, TOOL_RESULT]):
+        second = post(client, [SYSTEM, ask, *tail])
+        assert second.status_code == 200
+        assert second.headers["x-cuemem-session"] == first.headers["x-cuemem-session"]
+        assert upstream.proxied[-1]["messages"] == [asked[0], asked[1], *tail]
+    assert queries == []
+    turns = system.db.get_turns("alice", first.headers["x-cuemem-session"])
+    assert [(t.role, t.text) for t in turns] == [
+        ("user", ASK),
+        ("assistant", "final"),
+        ("assistant", "final"),
+    ]
+
+
+def test_a_kept_block_is_not_reused_for_a_later_turn_with_the_same_text(
+    client: TestClient,
+    proxy: MemoryProxy,
+    system: MemorySystem,
+    upstream: Upstream,
+    clock: Clock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """每个请求都以助手的续写前缀结尾的调用方（照旧算后续请求）：之后一轮说了同样的话时，那句
+    用户消息在请求里的位置不同，不再用上一轮留着的证据块；同一轮重发的（位置相同）照旧再用。"""
+    berlin_is_remembered(client, proxy, system, clock)
+    session = {"X-CueMem-Session": "s1"}
+    ask = {"role": "user", "content": "Where do I live?"}
+    prefill = {"role": "assistant", "content": "You live in", "prefix": True}
+    queries = count_retrievals(system, monkeypatch)
+    for _ in range(2):
+        assert post(client, [SYSTEM, ask, prefill], **session).status_code == 200
+    block = upstream.proxied[-1]["messages"][1]["content"]
+    assert queries == ["Where do I live?"] and "Berlin" in block
+    Memory.from_system(system).add("I moved to Paris", user_id="alice", wait=True)
+    answer = {"role": "assistant", "content": "You live in Berlin."}
+    second = post(client, [SYSTEM, ask, answer, ask, prefill], **session)
+    assert second.status_code == 200 and queries == ["Where do I live?"] * 2
+    sent = upstream.proxied[-1]["messages"]
+    assert "Paris" in sent[3]["content"] and not has_memory(sent[1])
+
+
+def test_a_photo_before_a_reminder_is_checked_for_room(
+    client: TestClient, system: MemorySystem, upstream: Upstream, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """要存的图片在最后一句用户消息里，它后面还有系统消息：转发之前照样查图片集合的余量（以前
+    看的是最后一条消息）。工具调用的后续请求不写用户消息，不查。"""
+    asked: list[bool] = []
+    check_room = system.vectors.check_room
+
+    def checked(space: str, *, images: bool = False) -> None:
+        asked.append(images)
+        check_room(space, images=images)
+
+    monkeypatch.setattr(system.vectors, "check_room", checked)
+    look = {"role": "user", "content": photo("Look at my cat")}
+    assert post(client, [SYSTEM, look, REMINDER]).status_code == 200
+    assert post(client, [SYSTEM, look, TOOL_CALL, TOOL_RESULT]).status_code == 200
+    assert asked == [True, False]
+    assert len(system.db.get_media("alice")) == 1
+
+
+def test_a_responses_input_ending_with_a_developer_item_is_remembered(
+    client: TestClient, system: MemorySystem, upstream: Upstream
+) -> None:
+    """/v1/responses 走同一条路：input 以 developer 的一项结尾时，用户的话照样写回。"""
+    said = [{"role": "user", "content": "I live in Berlin"}, {**REMINDER, "role": "developer"}]
+    assert respond(sdk_for(client), said).output_text == "Happy to help, Alice!"
+    assert [(t.role, t.text) for t in system.db.get_turns("alice")] == [
+        ("user", "I live in Berlin"),
+        ("assistant", "Happy to help, Alice!"),
+    ]
 
 
 def test_the_openai_sdk_tool_loop_keeps_its_memory(
@@ -1834,6 +2291,20 @@ def test_the_proxy_expires_old_traces_when_it_starts(
 def test_access_token(proxy: MemoryProxy, upstream: Upstream) -> None:
     with TestClient(create_proxy_app(proxy, token="secret")) as client:
         assert client.get("/health").status_code == 200  # 探活不鉴权
+        # 根路径是一页入口，同样不鉴权（第十轮体检 Q9：以前 404，启动时写出的 …/v1 也是 404）
+        index = client.get("/")
+        assert index.status_code == 200 and index.json() == {
+            "name": "cuemem memory proxy",
+            "version": __version__,
+            "base_url": "/v1",
+            "models": "/v1/models",
+            "docs": "/docs",
+            "health": "/health",
+            "ready": "/ready",
+        }
+        assert client.get("/", headers={"Origin": "https://evil.example"}).status_code == 403
+        assert client.get("/v1/models").status_code == 401
+        assert "/" not in client.get("/openapi.json").json()["paths"]
         assert chat(client, "hi", user="alice").status_code == 401
         ok = chat(client, "hi", user="alice", headers={"Authorization": "Bearer secret"})
         assert ok.status_code == 200
@@ -2008,6 +2479,56 @@ def test_the_model_actually_used_is_named_and_unknown_ones_warned(
     assert known.headers["x-cuemem-model"] == "deepseek-flash"
     warned = [r.getMessage() for r in caplog.records if r.name == "cuemem.api.proxy"]
     assert len(warned) == 1 and "'gpt-4o'" in warned[0] and "qwen3.8-flash" in warned[0]
+
+
+def test_a_long_unknown_model_name_is_cut(
+    client: TestClient, proxy: MemoryProxy, upstream: Upstream, caplog: pytest.LogCaptureFixture
+) -> None:
+    """第十轮体检 Q6：不认识的模型名是调用方写的（最长是请求体的上限），以前照原样记在
+    proxy._warned 里、照原样写进警告：1 MiB 的名字每个占 1 MiB 的内存与日志。现在只留前 200
+    个字符。"""
+    long = "m" * (1024 * 1024)
+    with caplog.at_level(logging.WARNING, logger="cuemem.api.proxy"):
+        embedded = client.post("/v1/embeddings", json={"model": long, "input": "x"})
+        assert embedded.status_code == 200
+        assert chat(client, "hi", model="x" + long).status_code == 200
+        assert chat(client, "hi", model=["y" * 5000]).status_code == 200  # 不是字符串的也一样
+    assert len(proxy._warned) == 3 and all(len(name) <= 201 for name in proxy._warned)
+    warned = [r.getMessage() for r in caplog.records if r.name == "cuemem.api.proxy"]
+    assert len(warned) == 3 and all(len(line) < 1000 for line in warned)
+    assert "m" * 200 + "…" in warned[0]
+    assert upstream.proxied[-1]["model"] == "qwen3.8-flash"
+
+
+def test_unknown_model_warnings_stop_at_the_cap(
+    client: TestClient, proxy: MemoryProxy, caplog: pytest.LogCaptureFixture
+) -> None:
+    """记过警告的模型名最多 1000 个。以前记满之后每个新名字的每个请求都再警告一次（“每个模型
+    名一次”不再成立，日志跟着请求数长）；现在记满时说一声，之后的新名字不再警告。"""
+    proxy._warned.update(f"model-{i}" for i in range(999))
+    with caplog.at_level(logging.WARNING, logger="cuemem.api.proxy"):
+        assert client.post("/v1/embeddings", json={"model": "last", "input": "x"}).is_success
+        warned = [r.getMessage() for r in caplog.records if r.name == "cuemem.api.proxy"]
+        assert len(warned) == 2 and "'last'" in warned[0]
+        assert "1000 different unknown model names" in warned[1]
+        assert "further ones are not logged" in warned[1]
+        caplog.clear()
+        for _ in range(2):
+            assert client.post("/v1/embeddings", json={"model": "more", "input": "x"}).is_success
+        assert client.post("/v1/embeddings", json={"model": "last", "input": "x"}).is_success
+    assert [r for r in caplog.records if r.name == "cuemem.api.proxy"] == []
+    assert len(proxy._warned) == 1000 and "more" not in proxy._warned
+
+
+def test_rejected_model_name_is_cut(system: MemorySystem, fake_api: FakeAPI) -> None:
+    """unknown_model="reject" 的 400 里也只写模型名的前 200 个字符（以前把整个名字写回去）。"""
+    proxy = MemoryProxy(system, http_client=fake_api.client(), mode="l1", unknown_model="reject")
+    with TestClient(create_proxy_app(proxy)) as client:
+        refused = chat(client, "hi", model="m" * (1024 * 1024), user="alice")
+    assert refused.status_code == 400
+    error = refused.json()["error"]
+    assert error["code"] == "model_not_found" and len(error["message"]) < 1000
+    assert "m" * 200 + "…" in error["message"]
 
 
 def test_unknown_models_can_be_rejected(
@@ -2634,6 +3155,85 @@ def test_a_responses_stream_relays_a_split_surrogate_pair(system: MemorySystem) 
     # 拼起来的全文是一对完整的代理项：JSON 解析出来就是那个字
     assert events[-1]["response"]["output"][0]["content"][0]["text"] == "Hi \U0001f600 there"
     assert answer.closed and relayed._runs[("alice", None)].busy == 0
+    # 第十轮体检 Q2：写进记忆的也是那个字。以前两半各自落单、存不进去，连用户的话一起丢了
+    assert [(t.role, t.text) for t in system.db.get_turns("alice")] == [
+        ("user", "What is my PIN?"),
+        ("assistant", "Hi \U0001f600 there"),
+    ]
+
+
+def test_a_chat_stream_with_a_split_surrogate_pair_is_written_back(system: MemorySystem) -> None:
+    """第十轮体检 Q2：/v1/chat/completions 的流式照上游的字节转给调用方（一直如此），写回时两半
+    合成原来的字。以前拼起来的回答带着两个落单的代理项，Memory.add 出 UnicodeEncodeError，这一轮
+    （用户的话与回答）只留下一条警告。"""
+    answer = Answer(["Hi \ud83d", "\ude00 there"])
+    _, chunks, _ = streaming(system, answer).stream(ASK_PIN, {})
+    raw = b"".join(chunks)
+    assert raw == b"".join(answer)
+    assert rb"Hi \ud83d" in raw and rb"\ude00 there" in raw
+    assert [(t.role, t.text) for t in system.db.get_turns("alice")] == [
+        ("user", "What is my PIN?"),
+        ("assistant", "Hi \U0001f600 there"),
+    ]
+
+
+def test_an_answer_with_a_lone_surrogate_is_returned_and_stored(system: MemorySystem) -> None:
+    """第十轮体检 Q2：非流式的回答截在半个字符上（"\\ud83d"，finish_reason 是 length）。以前
+    写回时这一轮被丢掉，响应体又写不成 UTF-8：上游答了 200、账也记了，调用方拿到的是 500。现在
+    响应体用 \\uXXXX 转义写出（JSON 的内容与上游的相同），记忆里那半个字是 U+FFFD。"""
+    message = {"role": "assistant", "content": "Sure \ud83d"}
+    body = {
+        "choices": [{"index": 0, "message": message, "finish_reason": "length"}],
+        "usage": {"prompt_tokens": 120, "completion_tokens": 30, "total_tokens": 150},
+    }
+    sent = json.dumps(body).encode()
+    transport = httpx2.MockTransport(lambda _: httpx2.Response(200, content=sent))
+    proxy = MemoryProxy(system, http_client=httpx2.Client(transport=transport))
+    with TestClient(create_proxy_app(proxy)) as client:
+        chat = client.post("/v1/chat/completions", json={**ASK_PIN, "stream": False})
+        assert chat.status_code == 200 and chat.json() == body
+        assert rb"Sure \ud83d" in chat.content
+        assert [(t.role, t.text) for t in system.db.get_turns("alice")] == [
+            ("user", "What is my PIN?"),
+            ("assistant", "Sure \ufffd"),
+        ]
+        # /v1/responses：回答与原样带回的 metadata 里都有落单的代理项（D-076 留下的那个 500）
+        ask = {**RESPOND_PIN, "stream": False, "user": "bob", "metadata": {"k": "\ud800"}}
+        answered = client.post(
+            "/v1/responses",
+            content=json.dumps(ask).encode(),
+            headers={"content-type": "application/json"},
+        )
+        assert answered.status_code == 200
+        assert answered.json()["metadata"]["k"] == "\ud800"
+        assert answered.json()["output"][0]["content"][0]["text"] == "Sure \ud83d"
+        assert [(t.role, t.text) for t in system.db.get_turns("bob")] == [
+            ("user", "What is my PIN?"),
+            ("assistant", "Sure \ufffd"),
+        ]
+
+
+def test_an_error_body_with_a_lone_surrogate_is_still_json() -> None:
+    """出错的响应体带着调用方给的字符串时同样不该变成 500。"""
+    error = ProxyError(400, "Unknown thing '\ud800'")
+    assert json.loads(error.response().body) == error.body
+
+
+@pytest.mark.parametrize(
+    ("text", "stored"),
+    [
+        ("Hi \ud83d\ude00 there", "Hi \U0001f600 there"),  # 分在两块里的一对：合成原来的字
+        ("Sure \ud83d", "Sure \ufffd"),  # 截在半个字符上
+        ("\ude00 x", "\ufffd x"),
+        ("x\ude00\ud83dy", "x\ufffd\ufffdy"),  # 顺序反了的两半不是一对
+        ("plain 中文 \U0001f600", "plain 中文 \U0001f600"),
+        ("ascii", "ascii"),
+        ("", ""),
+    ],
+)
+def test_well_formed_text(text: str, stored: str) -> None:
+    assert proxy_module._well_formed(text) == stored
+    stored.encode("utf-8")
 
 
 @pytest.mark.parametrize("reply", [REJECT, RATE_LIMIT, TIMEOUT])
@@ -2836,3 +3436,271 @@ def test_usage_of_an_unknown_shape() -> None:
     assert _usage({"usage": reported}) == Usage(
         input_tokens=9, output_tokens=4, cached_input_tokens=5, reasoning_tokens=3
     )
+
+
+# ---------- trace 与日志（第十轮体检 Q13） ----------
+
+
+def raw_traces(system: MemorySystem) -> str:
+    """traces 目录里全部文件的原文。"""
+    paths = sorted(system.settings.paths.traces.glob("*"))
+    return "".join(p.read_bytes().decode("utf-8", "surrogateescape") for p in paths)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_a_recall_failure_is_logged_once_and_traced(
+    client: TestClient,
+    system: MemorySystem,
+    upstream: Upstream,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    stream: bool,
+) -> None:
+    """想起失败以前只有响应头 X-CueMem-Level: error：proxy_recall_failed 记在没有打开的 trace 上
+    （哪里也没写），也没有日志。现在写一行名字是 proxy 的 trace（只有出错的类型与状态码：供应商
+    的出错可能引着提问的原话），记一条警告——同一个用户同一种出错只记一次，想起成功之后再失败
+    时再记。照常想起、照常写回的请求不多写这一行；删除空间时这些行一起删掉。"""
+    chat(client, "I live in Berlin", user="alice")
+    chat(client, "I like jazz", user="alice")  # 想起了上一段：照常的请求
+    assert trace_lines(system) == []
+    retrieve = system.retrieve
+
+    def broken(*args: Any, **kwargs: Any) -> Any:
+        raise EmbeddingAPIError("HTTP 503 for 'Where does my sister Ana live?'", status=503)
+
+    def warnings() -> list[str]:
+        return [r.getMessage() for r in caplog.records if "could not recall" in r.getMessage()]
+
+    with caplog.at_level(logging.WARNING, logger="cuemem.api.proxy"):
+        monkeypatch.setattr(system, "retrieve", broken)
+        for _ in range(2):
+            failed = chat(client, "Where does my sister Ana live?", user="alice", stream=stream)
+            assert failed.status_code == 200 and failed.headers["x-cuemem-level"] == "error"
+        assert len(warnings()) == 1
+        assert "(EmbeddingAPIError, status 503)" in warnings()[0] and "Ana" not in warnings()[0]
+        monkeypatch.setattr(system, "retrieve", retrieve)
+        assert chat(client, "Hello again", user="alice").headers["x-cuemem-level"] == "L1"
+        monkeypatch.setattr(system, "retrieve", broken)
+        chat(client, "Where does my sister Ana live?", user="alice", stream=stream)
+        assert len(warnings()) == 2
+    lines = trace_lines(system)
+    assert [line["name"] for line in lines] == ["proxy"] * 3
+    assert [line["attrs"]["stream"] for line in lines] == [stream] * 3
+    assert {(line["attrs"]["space"], line["attrs"]["level"]) for line in lines} == {
+        ("alice", "error")
+    }
+    failures = proxy_events(system, "proxy_recall_failed")
+    assert failures == [{"error": "EmbeddingAPIError", "status": 503}] * 3
+    assert "Ana" not in json.dumps(lines)
+
+    Memory.from_system(system).delete_all(user_id="alice")
+    assert trace_lines(system) == [] and "alice" not in raw_traces(system)
+
+
+def test_a_kept_write_back_is_logged_once_and_traced(
+    client: TestClient,
+    system: MemorySystem,
+    upstream: Upstream,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """写回没写进去、留着重试：以前要到丢掉时才有日志，proxy_write_failed 也没写进任何 trace。
+    现在记一条警告（这个会话留着的都写进去之前只记一次）与 trace 里的一个事件（kept 为真），
+    里面没有消息的原文。"""
+    outage = Outage(system, monkeypatch)
+    session = {"X-CueMem-Session": "s1"}
+
+    def kept() -> list[str]:
+        return [r.getMessage() for r in caplog.records if "will retry" in r.getMessage()]
+
+    with caplog.at_level(logging.WARNING, logger="cuemem.api.proxy"):
+        chat(client, "I live in Berlin", user="alice", headers=session)
+        chat(client, "I like jazz", user="alice", headers=session)
+        assert len(kept()) == 1 and "kept 1 write-back(s) of proxy session s1" in kept()[0]
+        expected = {"error": "EmbeddingAPIError", "status": 503, "kept": True}
+        assert proxy_events(system, "proxy_write_failed") == [expected] * 2
+        lines = trace_lines(system)
+        assert [line["attrs"]["session"] for line in lines] == ["s1", "s1"]
+        assert "Berlin" not in json.dumps(lines) and "jazz" not in json.dumps(lines)
+
+        outage.status = None
+        chat(client, "I like tea", user="alice", headers=session)  # 留着的都写进去了
+        assert len(system.db.get_turns("alice", "s1")) == 6 and len(trace_lines(system)) == 2
+        outage.status = 503
+        chat(client, "I like rain", user="alice", headers=session)
+        assert len(kept()) == 2
+
+
+def test_a_stopped_stream_is_traced(system: MemorySystem) -> None:
+    """流没读完（调用方停下）：proxy_stream_incomplete 写进了 trace，只有怎么结束的与读到的字数。"""
+    answer = Answer(["Your PIN is"], endless=True)
+    _, chunks, _ = streaming(system, answer).stream(ASK_PIN, {})
+    for _ in range(4):
+        next(chunks)
+    chunks.close()
+    [line] = trace_lines(system)
+    assert line["attrs"]["space"] == "alice" and line["attrs"]["stream"] is True
+    [event] = proxy_events(system, "proxy_stream_incomplete")
+    assert event["ended"] == "stopped" and event["chars"] > 0
+    assert "PIN" not in json.dumps(line)
+
+
+def test_a_reused_recall_is_traced(
+    client: TestClient, proxy: MemoryProxy, system: MemorySystem, upstream: Upstream, clock: Clock
+) -> None:
+    """工具调用的后续请求再用留着的证据块、不检索：没有 retrieve 的 trace，写一行 proxy 的
+    （proxy_recall 带 reused）。第一次想起的请求有自己的 retrieve，不多写。"""
+    berlin_is_remembered(client, proxy, system, clock)
+    upstream.reply = CALLS_FIND
+    first = chat(client, ASK, user="alice", tools=TOOLS)
+    assert trace_lines(system) == []
+    upstream.reply = "final"
+    follow_up(client)
+    recalled = int(first.headers["x-cuemem-recalled"])
+    assert proxy_events(system, "proxy_recall") == [
+        {"level": "L1", "recalled": recalled, "reused": True}
+    ]
+    [line] = trace_lines(system)
+    assert ASK not in json.dumps(line) and "Berlin" not in json.dumps(line)
+
+
+def test_a_space_deleted_during_a_request_gets_no_trace_line(
+    client: TestClient,
+    proxy: MemoryProxy,
+    system: MemorySystem,
+    upstream: Upstream,
+    clock: Clock,
+    fake_api: FakeAPI,
+) -> None:
+    """后续请求等上游回答的时候整个空间被删了（delete_all 清掉这个空间的全部 trace）：回答不
+    写回，这个请求的 trace 也不写——不然删除之后又留下一行写着这个用户的记录。"""
+    berlin_is_remembered(client, proxy, system, clock)
+    upstream.reply = CALLS_FIND
+    chat(client, ASK, user="alice", tools=TOOLS)
+    memory = Memory.from_system(system)
+
+    def reply(body: dict[str, Any]) -> str | dict[str, Any]:
+        if body["messages"][0].get("content") != SYSTEM["content"]:
+            return upstream.model(body)
+        delete = threading.Thread(target=memory.delete_all, kwargs={"user_id": "alice"})
+        delete.start()
+        delete.join()
+        return "You live in Berlin: shop P01 is nearby."
+
+    fake_api.chat_replies = [reply]
+    assert follow_up(client).status_code == 200
+    assert system.db.get_turns("alice") == []
+    assert "alice" not in raw_traces(system)
+
+
+def test_no_trace_holds_forgotten_text(
+    client: TestClient,
+    proxy: MemoryProxy,
+    system: MemorySystem,
+    upstream: Upstream,
+    clock: Clock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """遗忘之后 traces 目录里一个字节也不剩被删的原话：代理自己的 trace 行（想起失败、写回留着、
+    再用证据块）里本来就没有提问、回答与出错的原文，遗忘不用找它们，它们也照旧留着。"""
+    berlin_is_remembered(client, proxy, system, clock)
+    secret = "My sister Ana was born on October 3 in Lisbon"
+    retrieve = system.retrieve
+
+    def broken(*args: Any, **kwargs: Any) -> Any:
+        raise EmbeddingAPIError(f"HTTP 400: rejected input {secret!r}", status=400)
+
+    monkeypatch.setattr(system, "retrieve", broken)
+    session = {"X-CueMem-Session": "s1"}
+    chat(client, secret, user="alice", headers=session)  # 想起失败，出错里引着原话
+    monkeypatch.setattr(system, "retrieve", retrieve)
+    outage = Outage(system, monkeypatch)
+    upstream.reply = f"Noted: {secret}."
+    history = [{"role": "user", "content": secret}]
+    chat(client, f"Repeat it: {secret}", history, user="alice", headers=session)  # 写回留着
+    outage.status = None
+    upstream.reply = CALLS_FIND
+    chat(client, ASK, history, user="alice", headers=session, tools=TOOLS)
+    upstream.reply = f"As I said: {secret}."
+    messages = [SYSTEM, *history, {"role": "user", "content": ASK}, TOOL_CALL, TOOL_RESULT]
+    body = {"model": "qwen3.8-flash", "messages": messages, "user": "alice", "tools": TOOLS}
+    assert client.post("/v1/chat/completions", json=body, headers=session).status_code == 200
+    kinds = {e["kind"] for line in trace_lines(system) for e in line["events"]}
+    assert kinds == {"proxy_recall_failed", "proxy_write_failed", "proxy_recall"}
+    assert "Ana" in raw_traces(system)  # 检索与写入的 trace 里有原话
+
+    doomed = [t.id for t in system.db.get_turns("alice", "s1") if "Ana" in t.text]
+    assert len(doomed) == 4
+    system.forget("alice", turn_ids=doomed)
+    left = raw_traces(system)
+    for word in ("Ana", "October", "Lisbon"):
+        assert word not in left
+    assert len(trace_lines(system)) == 3  # 代理自己的几行里没有原话，照旧留着
+
+
+def test_write_backs_dropped_when_a_session_ends_are_traced(
+    client: TestClient,
+    proxy: MemoryProxy,
+    system: MemorySystem,
+    upstream: Upstream,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """会话收尾（闲置、退出）时最后再写一次还是写不进去的写回：没有请求，记在名字是 proxy_close
+    的一行里（kept 为假）。没有事件的收尾不写这一行。"""
+    Outage(system, monkeypatch)
+    chat(client, "I live in Berlin", user="alice", headers={"X-CueMem-Session": "s1"})
+    chat(client, "I like jazz", user="bob", headers={"X-CueMem-Session": "s2"})
+    Memory.from_system(system).delete_all(user_id="bob")  # 之后的收尾不留下写着 bob 的行
+    proxy.close_all()
+    [line] = trace_lines(system, "proxy_close")
+    assert line["attrs"] == {"space": "alice", "session": "s1"}
+    assert [{k: v for k, v in e.items() if k != "t_ms"} for e in line["events"]] == [
+        {"kind": "proxy_write_failed", "error": "EmbeddingAPIError", "status": 503, "kept": False}
+    ]
+    # 查全部文件的原文：收尾不把已经删掉、还空着的空间交给后台巩固，没有它的 consolidate 行
+    # （第十轮复审；以前那一行什么时候写下不一定）
+    if system.worker is not None:
+        system.worker.wait()
+    assert "bob" not in raw_traces(system) and "Berlin" not in json.dumps(trace_lines(system))
+    proxy.close_all()
+    assert len(trace_lines(system, "proxy_close")) == 1
+
+
+# ---------- 探活里的写回（第十轮体检 Q12） ----------
+
+
+def test_health_reports_waiting_and_dropped_write_backs(
+    client: TestClient,
+    proxy: MemoryProxy,
+    system: MemorySystem,
+    upstream: Upstream,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """向量接口故障时请求照常 200，写回留在内存里等重试，进程退出时还写不进去就丢了：以前
+    /health 只有 open_runs，两个探活都看不出来。现在多两个数：留着的写回与这个进程丢掉的写回。"""
+
+    def health() -> dict[str, Any]:
+        body = client.get("/health").json()
+        assert body["ok"] is True and body["open_runs"] == proxy.open_runs()
+        return {k: body[k] for k in ("write_backs_waiting", "write_backs_dropped")}
+
+    assert health() == {"write_backs_waiting": 0, "write_backs_dropped": 0}
+    outage = Outage(system, monkeypatch)
+    session = {"X-CueMem-Session": "s1"}
+    chat(client, "I live in Berlin", user="alice", headers=session)
+    assert health() == {"write_backs_waiting": 1, "write_backs_dropped": 0}
+    outage.status = None
+    chat(client, "I like jazz", user="alice", headers=session)
+    assert health() == {"write_backs_waiting": 0, "write_backs_dropped": 0}
+    assert len(system.db.get_turns("alice", "s1")) == 4
+
+    outage.status = 503  # 积压超过上限：丢掉最早的
+    monkeypatch.setattr("cuemem.api.proxy.MAX_UNSAVED", 2)
+    for i in range(3):
+        chat(client, f"note {i}", user="alice", headers=session)
+    assert health() == {"write_backs_waiting": 2, "write_backs_dropped": 1}
+    proxy.close_all()  # 退出时再试一次，还写不进去：丢掉
+    assert health() == {"write_backs_waiting": 0, "write_backs_dropped": 3}
+    outage.status = 400  # 重试也没用的出错：当场丢掉
+    chat(client, "note 3", user="alice", headers=session)
+    assert health() == {"write_backs_waiting": 0, "write_backs_dropped": 4}

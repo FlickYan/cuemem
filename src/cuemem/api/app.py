@@ -77,13 +77,17 @@ from cuemem.api.limits import (
     concurrency_limit,
 )
 from cuemem.api.memories import _error, install_error_format, memories_router
+from cuemem.api.metrics import add_route as add_metrics_route
+from cuemem.api.metrics import for_system as metrics_for
+from cuemem.api.metrics import install as install_metrics
+from cuemem.api.metrics import refresh_stats, worker_alive
 from cuemem.api.service import ChatService
 from cuemem.config import extra_remedy
 from cuemem.errors import CueMemError, SessionLimitError, VectorStoreFullError
 from cuemem.memory import MemorySystem, RecallMode
-from cuemem.portable import export_plan, import_space, iter_export_json
+from cuemem.portable import export_plan, import_space, iter_export_json, longest_session_id
 from cuemem.read.controller import Router
-from cuemem.sdk import Memory
+from cuemem.sdk import MAX_ID_CHARS, Memory, ids_too_long
 
 if TYPE_CHECKING:
     from cuemem.api.proxy import MemoryProxy
@@ -239,19 +243,21 @@ def _guard(
     max_import_bytes: int = MAX_IMPORT_BYTES,
     keys: AnyKeys | None = None,
     allow_ip_hosts: bool = False,
+    on_throttle: Callable[[str], None] | None = None,
 ) -> None:
     """浏览器侧的防护与请求体的上限（create_app 与 create_proxy_app 共用）；Host 检查在最外层，
     先于 Origin，再是请求体的上限（api/limits.py；keys：限定作用域的令牌导入也用 max_body_bytes，
     同时在处理的请求体加起来有上限）。这三项都不读请求体。allow_ip_hosts：allowed_hosts 之外
     另外接受任何 IP 地址作为 Host（TrustedHosts 的 ip_literals）。一个限定作用域的令牌同时在
     处理的请求数的上限这时从环境变量 CUEMEM_MAX_CONCURRENT_PER_KEY 读（limits.concurrency_limit，
-    写错时 CueMemError）。"""
+    写错时 CueMemError）。on_throttle：开了 /metrics 时，BodyLimit 每挡回一个请求通知一次。"""
     app.add_middleware(
         BodyLimit,
         max_body_bytes=max_body_bytes,
         max_import_bytes=max_import_bytes,
         keys=keys,
         max_concurrent=concurrency_limit(),
+        on_throttle=on_throttle,
     )
     app.add_middleware(SameOriginOnly, hosts=origin_hosts)
     if allowed_hosts is not None:
@@ -328,10 +334,21 @@ def _router(value: str | None) -> Router | None:
 
 
 def _check_space(who: Principal, space: str) -> str:
-    """令牌的作用域之外的空间：403（空间是请求自己点名的，不涉及别人有没有数据）。"""
+    """令牌的作用域之外的空间：403（空间是请求自己点名的，不涉及别人有没有数据）。用户或 Agent
+    的 ID 超过 sdk.MAX_ID_CHARS 个字符的空间 400：限定作用域的令牌用不了（第十轮体检 Q7），
+    管理令牌照常按空间 ID 访问已有的这种空间。"""
     if not who.allows(space):
+        _refuse_long_ids(space)
         raise HTTPException(403, f"这个访问令牌不能访问记忆空间 {space}")
     return space
+
+
+def _refuse_long_ids(space: str | None) -> None:
+    if space and ids_too_long(space):
+        raise HTTPException(
+            400,
+            f"用户与 Agent 的 ID 最多 {MAX_ID_CHARS} 个字符：这个访问令牌不能用 ID 更长的记忆空间",
+        )
 
 
 def _import_target(data: Mapping[str, Any], space: str | None) -> str | None:
@@ -390,7 +407,7 @@ def _sweep_jobs(system: MemorySystem, *idle: Callable[[], object]) -> list[Calla
     （启动时与之后每小时一次，见 MemorySystem.recover_media），设了 traces_retention_days 时再
     加上删过期的 trace（启动时与之后每天一次，见 MemorySystem.expire_traces），设了
     expired_retention_days 时再加上删过期的记忆（同样每天一次，见 MemorySystem.expire_memories）。
-    cuemem serve 与 cuemem proxy 共用。"""
+    cuemem serve、cuemem proxy 与 cuemem mcp（stdio，没有要结束的闲置会话）共用。"""
     jobs = list(idle)
     if system.media is not None and system.media.owner is not None:  # 写标记的媒体库
         jobs.append(_every(RECOVER_MEDIA_INTERVAL_S, system.recover_media))
@@ -457,6 +474,7 @@ def create_app(
     max_body_bytes: int = MAX_BODY_BYTES,
     max_import_bytes: int = MAX_IMPORT_BYTES,
     mcp: bool = True,
+    metrics: bool = False,
 ) -> FastAPI:
     """token 非空时启用访问令牌：接口要带 Bearer 令牌，界面要先登录。keys：管理令牌之外还有限定
     作用域的令牌（Keys.from_env，见 api/auth.py；给了时不看 token）：每个令牌只能访问自己作用域
@@ -489,8 +507,14 @@ def create_app(
     的会话交给抽取（一次，见 _adopt_after）。设了 traces_retention_days、expired_retention_days 时
     这个线程还删过期的 trace、过期的记忆（启动时与之后每天一次，见 _sweep_jobs），idle_minutes 为
     None 时也起。
+
+    metrics：提供 GET /metrics（Prometheus 文本格式，只给管理令牌；第十轮体检 Q18，见
+    api/metrics.py）。默认不提供：没有这个路由与它的中间件，什么都不多做。打开时清理线程总是
+    起（每分钟刷新任务数、空间数与向量库的状态）。cuemem serve --metrics 或 CUEMEM_METRICS=1。
     """
     _clear_uploads(upload_dir)
+    registry = metrics_for(service.system) if metrics else None
+    throttled = registry.throttled if registry is not None else None
     v1 = Memory.from_system(service.system)  # /api/v1 的 run 由清理线程结束闲置的
     v1.max_open_runs = service.max_open_sessions  # 一个空间开着的 run 与对话会话同一个上限
 
@@ -510,6 +534,8 @@ def create_app(
             # 之前的进程留下、过了一个闲置期还没人接着写的会话交给抽取（从启动时算起）
             idle.append(_adopt_after(service.system, idle_s))
         jobs = _sweep_jobs(service.system, *idle)  # 只设了保留天数时也要起线程
+        if registry is not None:  # 排在最后：数据库的锁被占着时不耽误前面的
+            jobs.append(refresh_stats(service.system, registry))
         if not jobs:
             yield
             return
@@ -557,11 +583,34 @@ def create_app(
     # 探活跟着等，Docker 的 HEALTHCHECK 5 秒就超时）
     @app.get("/api/health")
     async def health() -> dict[str, Any]:
-        return {"ok": True, "version": __version__, "open_sessions": len(service.sessions)}
+        body = {"ok": True, "version": __version__, "open_sessions": len(service.sessions)}
+        if proxy is not None:  # 同时提供记忆代理时：它进行中的会话与留着、丢掉的写回
+            waiting, dropped = proxy.write_backs()
+            body["proxy"] = {
+                "open_runs": proxy.open_runs(),
+                "write_backs_waiting": waiting,
+                "write_backs_dropped": dropped,
+            }
+        return body
 
     @app.get("/api/ready")  # 不鉴权：向量库与后台巩固能不能用（见 _readiness）
     async def ready() -> JSONResponse:
         return await _readiness(service.system, ready_limiter)
+
+    if registry is not None:
+
+        def live() -> dict[str, float]:  # /metrics 里当场从内存读的几项
+            values = {"cuemem_open_sessions": len(service.sessions), **worker_alive(service.system)}
+            if proxy is not None:
+                waiting, dropped = proxy.write_backs()
+                values["cuemem_open_runs"] = proxy.open_runs()
+                values["cuemem_write_backs_waiting"] = waiting
+                values["cuemem_write_backs_dropped_total"] = dropped
+            return values
+
+        add_metrics_route(app, registry, keys, live)
+        if proxy is not None:
+            proxy.on_throttle = throttled
 
     @api.get("/api/spaces")
     def spaces(http: Request) -> list[dict[str, Any]]:
@@ -573,6 +622,8 @@ def create_app(
         who = principal_of(http)
         held = spaces_over_cap(who, space, service.system.db.space_ids)
         if held is not None:
+            if throttled is not None:
+                throttled("spaces")
             raise HTTPException(
                 429,
                 f"这个访问令牌最多有 {who.max_spaces} 个记忆空间，已经有 {held} 个：已有的空间照常"
@@ -586,6 +637,8 @@ def create_app(
         try:
             session = service.start(request.space, at=request.at)
         except SessionLimitError as exc:  # 结束一个会话或等闲置的会话被清理（每分钟一次）
+            if throttled is not None:
+                throttled("open_sessions")
             raise HTTPException(429, str(exc), headers={"Retry-After": "60"}) from exc
         return SessionOut(
             session_id=session.session_id, space=session.space_id, started_at=session.started_at
@@ -733,8 +786,15 @@ def create_app(
         """导入 export 的结果（N12）：写回原始日志，派生记忆在后台重新抽取。写进作用域之外的
         空间（参数，或文件里的 space_id）时 403，什么都不写。"""
         target = _import_target(data, space)
-        if not principal_of(http).allows(target):
+        who = principal_of(http)
+        if not who.allows(target):
+            _refuse_long_ids(target)
             raise HTTPException(403, f"这个访问令牌不能导入到记忆空间 {target}")
+        if not who.admin and (longest := longest_session_id(data)) > MAX_ID_CHARS:
+            # 会话 ID 写在它的每句发言上。管理令牌与命令行照常能导入（恢复有上限之前的导出）
+            raise HTTPException(
+                400, f"会话 ID 最多 {MAX_ID_CHARS} 个字符（文件里最长的有 {longest} 个）"
+            )
         room(http, target)
         with _errors():
             report = import_space(service.system, data, space_id=space)
@@ -751,17 +811,48 @@ def create_app(
     app.include_router(api)
     # Mem0 形状的记忆接口（/api/v1）：与界面、记忆代理共用同一个记忆系统，鉴权与作用域相同
     app.include_router(memories_router(v1, dependencies=guarded, route_class=checked))
-    install_error_format(app)
+    install_error_format(app, throttled)
     if proxy is not None:
         from cuemem.api.proxy import proxy_router
 
         app.include_router(proxy_router(proxy, dependencies=guarded))
     if mcp:  # 在界面之前：界面挂在根路径上
         _serve_mcp(app, service, keys)
-    if ui and importlib.util.find_spec("gradio") is None:
+    no_gradio = importlib.util.find_spec("gradio") is None
+    if ui and no_gradio:
         # 界面是可选依赖 cuemem[ui]：没装时照常提供接口与记忆代理
         logger.warning("演示界面要用可选依赖 ui（Gradio），没有安装：%s", extra_remedy("ui"))
         ui = False
+    if not ui:
+        # cuemem serve 发现没装 Gradio 时自己就传 ui=False：按装没装来说明，不按参数
+        ui_hint = (
+            f"The browser UI is an optional extra: {extra_remedy('ui')}"
+            if no_gradio
+            else "The browser UI is off: the server was started with --no-ui."
+        )
+
+        # 没有界面时根路径以前是 404：照 README 用 pip 装（没有 ui 这个可选依赖）、打开首页的人
+        # 只看到 {"detail":"Not Found"}（第十轮体检 Q9）。不鉴权，同 /api/health：只有版本号与
+        # 挂了哪些入口，没有构建号
+        @app.get("/", include_in_schema=False)
+        async def index(request: Request) -> dict[str, Any]:
+            root = str(request.scope.get("root_path", "")).rstrip("/")  # 同 /docs
+            body = {
+                "name": "cuemem",
+                "version": __version__,
+                "ui": False,
+                "ui_hint": ui_hint,
+                "docs": root + "/docs",
+                "health": root + "/api/health",
+                "ready": root + "/api/ready",
+                "memory_api": root + "/api/v1",
+            }
+            if proxy is not None:
+                body["openai_proxy"] = root + "/v1"
+            if mcp:
+                body["mcp"] = root + "/mcp"
+            return body
+
     if ui:
         import gradio as gr
 
@@ -799,7 +890,10 @@ def create_app(
         max_import_bytes=max_import_bytes,
         keys=keys,
         allow_ip_hosts=allow_ip_hosts,
+        on_throttle=throttled,
     )
+    if registry is not None:  # 最后装：在最外层，被上面三项挡回去的请求也算
+        install_metrics(app, registry, ui=ui)
     return app
 
 

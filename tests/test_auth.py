@@ -10,14 +10,16 @@ import functools
 import hashlib
 import io
 import json
+import logging
 import os
 import re
+import sqlite3
 import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -32,9 +34,10 @@ from scripted import ScriptedModel, echo_extraction
 from cuemem import MemoryClient
 from cuemem.agent import Agent
 from cuemem.api import auth
+from cuemem.api import proxy as proxy_module
 from cuemem.api.app import create_app
 from cuemem.api.auth import ADMIN, Keys, Principal, Scope
-from cuemem.api.proxy import MemoryProxy, create_proxy_app
+from cuemem.api.proxy import MemoryProxy, ProxyError, create_proxy_app
 from cuemem.api.service import ChatService
 from cuemem.config import Settings
 from cuemem.core.models import SessionIn, TurnIn
@@ -570,6 +573,99 @@ def test_api_sessions_and_import_stay_in_scope(world: World) -> None:
     imported = http.post("/api/spaces/import", json=dump, params={"space": "alice"}, headers=alice)
     assert imported.status_code == 200 and imported.json()["space_id"] == "alice"
     assert len(world.system.db.get_turns("alice")) == before["alice"] + 1
+
+
+def test_ids_over_the_limit_are_400_for_scoped_keys(world: World) -> None:
+    """第十轮体检 Q7：用户与 Agent 的 ID 最多 256 个字符。user 是 "*" 的令牌（给后端用的写法）
+    点名更长的 ID 时每个接口都是 400（不是 403，也不照收），不建空间、不转发；Agent 不限的令牌
+    （user: alice）给更长的 X-CueMem-Agent 也一样。限定作用域的令牌也不能导入会话 ID 更长的
+    文件（会话 ID 写在它的每句发言上），管理令牌照常（恢复以前的导出）。"""
+    http, system = world.http, world.system
+    long = "u" * 257
+    spaces, before = system.db.space_ids(), world.turns()
+    shop, alice, admin = bearer(SHOP_USERS_TOKEN), bearer(ALICE_TOKEN), bearer(ADMIN_TOKEN)
+
+    for response in (
+        _chat(http, SHOP_USERS_TOKEN, user=long, headers={"X-CueMem-Agent": "shop"}),
+        _chat(http, ALICE_TOKEN, user="alice", headers={"X-CueMem-Agent": long}),
+        _chat(http, ADMIN_TOKEN, user=long),
+    ):
+        assert response.status_code == 400, response.text
+        error = response.json()["error"]
+        assert error["param"] == "user" and "at most 256 characters" in error["message"]
+    assert world.forwarded() == 0 and world.proxy.open_runs() == 0
+
+    v1 = [
+        http.post("/api/v1/memories", json={"messages": "hi", "user_id": long}, headers=admin),
+        http.post(
+            "/api/v1/memories",
+            json={"messages": "hi", "user_id": long, "agent_id": "shop"},
+            headers=shop,
+        ),
+        http.post(
+            "/api/v1/memories",
+            json={"messages": "hi", "user_id": "alice", "agent_id": long},
+            headers=alice,
+        ),
+        http.post(
+            "/api/v1/memories",
+            json={"messages": "hi", "user_id": "alice", "run_id": "r" * 257},
+            headers=alice,
+        ),
+        http.post("/api/v1/runs", json={"user_id": "alice", "run_id": "r" * 257}, headers=alice),
+        http.get("/api/v1/memories", params={"user_id": long}, headers=admin),
+        http.post("/api/v1/wait", json={"user_id": long}, headers=admin),
+    ]
+    dump = http.get("/api/spaces/alice/export", headers=admin).json()
+    v1.append(  # 以前这个接口上 space_for 的 ValueError 没人接：500
+        http.post("/api/v1/import", json={"data": dump, "user_id": long}, headers=admin)
+    )
+    for response in v1:
+        assert response.status_code == 400, response.text
+        error = response.json()["error"]
+        assert error["type"] == "ValueError" and "at most 256 characters" in error["message"]
+
+    # /api 按空间 ID：ID 更长的空间限定作用域的令牌用不了（400），管理令牌照常
+    for space in (f"shop/{long}", f"shop%2F{long}"):
+        refused = http.get(f"/api/spaces/{space}/profile", headers=shop)
+        assert refused.status_code == 400 and "256" in refused.json()["detail"], refused.text
+    started = http.post("/api/sessions", json={"space": f"shop/{long}"}, headers=shop)
+    assert started.status_code == 400 and "256" in started.json()["detail"]
+    assert http.get(f"/api/spaces/{long}/profile", headers=admin).status_code == 200
+    assert http.get("/api/spaces/shop/nobody/profile", headers=alice).status_code == 403
+
+    renamed = {**dump, "sessions": [{**dump["sessions"][0], "session_id": "s" * 257}]}
+    params = {"space": f"shop/{long}"}
+    refused = http.post("/api/spaces/import", json=dump, params=params, headers=shop)
+    assert refused.status_code == 400 and "256" in refused.json()["detail"]
+    refused = http.post(
+        "/api/spaces/import", json=renamed, params={"space": "alice"}, headers=alice
+    )
+    assert refused.status_code == 400 and "257" in refused.json()["detail"]
+    moved = {"data": {**dump, "space_id": f"shop/{long}"}}  # 文件里的空间：也是 400，不是 403
+    refused = http.post("/api/v1/import", json=moved, headers=shop)
+    assert refused.status_code == 400 and "256" in refused.json()["error"]["message"]
+    refused = http.post("/api/v1/import", json={"data": renamed, "user_id": "alice"}, headers=alice)
+    assert refused.status_code == 400, refused.text
+    assert "session_id must be at most 256 characters" in refused.json()["error"]["message"]
+    assert system.db.space_ids() == spaces and world.turns() == before
+    restored = http.post(
+        "/api/spaces/import", json=renamed, params={"space": "alice"}, headers=admin
+    )
+    assert restored.status_code == 200, restored.text
+    assert len(system.db.get_turns("alice", "s" * 257)) == 1
+
+
+def test_key_files_with_ids_over_the_limit_are_refused() -> None:
+    """令牌文件里写死的 ID（或前缀）超过 256 个字符：启动时就报错。这样的 ID 哪个接口都不收，
+    留着的话 Principal.home 在请求时才 ValueError。"""
+    for scope in (f"user: {'u' * 257}", f'user: "{"u" * 257}*"', f"agent: {'a' * 257}"):
+        text = f"keys:\n  - name: k\n    token: {ALICE_TOKEN}\n    scopes:\n      - {{{scope}}}\n"
+        with pytest.raises(AccessKeysError, match="最多 256 个字符"):
+            Keys.parse(text)
+    fits = f"keys:\n  - name: k\n    token: {ALICE_TOKEN}\n    scopes:\n      - user: {'u' * 256}\n"
+    key = Keys.parse(fits).resolve(ALICE_TOKEN)
+    assert key is not None and key.home() == "u" * 256
 
 
 def _forbidden(call: Callable[[], Any]) -> None:
@@ -1143,6 +1239,230 @@ def test_scoped_keys_without_limits_forward_the_same_bytes(
     assert sent[0] == sent[1]
 
 
+BUDGET_TOKEN = "budget-token-0123456789"
+BUDGETS = f"""
+keys:
+  - name: metered
+    token: {BUDGET_TOKEN}
+    scopes: [{{user: alice}}]
+    max_daily_tokens: 200
+  - name: plain
+    token: {PLAIN_TOKEN}
+    scopes: [{{user: alice}}]
+"""
+Budgeted = tuple[TestClient, MemoryProxy, FakeAPI, MemorySystem]
+
+
+@pytest.fixture
+def budgeted(n3_settings: Settings, fake_api: FakeAPI) -> Iterator[Budgeted]:
+    fake_api.chat_replies = ["Your PIN is 1234"]
+    system = MemorySystem.from_settings(n3_settings, http_client=fake_api.client())
+    proxy = MemoryProxy(system, http_client=fake_api.client(), mode="l1")
+    app = create_proxy_app(proxy, keys=Keys.parse(BUDGETS, ADMIN_TOKEN))
+    try:
+        with TestClient(app) as http:
+            yield http, proxy, fake_api, system
+    finally:
+        proxy.close_all()
+        system.close()
+
+
+def _tables(system: MemorySystem) -> set[str]:
+    """账本文件里的表。"""
+    conn = sqlite3.connect(system.settings.paths.ledger)
+    try:
+        return {name for (name,) in conn.execute("SELECT name FROM sqlite_master")}
+    finally:
+        conn.close()
+
+
+def test_a_daily_token_budget_refuses_once_it_is_used(
+    budgeted: Budgeted, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """第十轮体检 Q19：令牌写了 max_daily_tokens（这里 200）时，记忆代理转发的补全按上游报的
+    输入加输出的 token 数累计（假上游每次 120 + 30），到了预算之后 429（budget_exceeded，带
+    Retry-After），在检索、开会话与转发之前；/v1/responses 与流式一样。别的令牌不受影响。第二天
+    重新算；重启（新的 MemoryProxy，同一个账本）之后照旧拒绝。"""
+    http, proxy, fake_api, system = budgeted
+    noon = datetime(2026, 11, 24, 12, 0, 0)
+    monkeypatch.setattr(proxy_module, "_now", lambda: noon)
+    one = {"X-CueMem-Session": "s1"}  # 同一个会话：期间没有后台抽取的请求
+    for _ in range(2):  # 第二次开始之前用了 150，还没到 200：放行（请求开始之前查）
+        assert _chat(http, BUDGET_TOKEN, user="alice", headers=one).status_code == 200
+    assert system.ledger.key_tokens("metered", "2026-11-24") == 300
+    sent, turns = len(fake_api.chat_requests), len(system.db.get_turns("alice"))
+    for extra in ({"user": "alice"}, {}, {"stream": True}, {"path": "/v1/responses"}):
+        refused = _chat(http, BUDGET_TOKEN, **extra)
+        assert refused.status_code == 429, refused.text
+        error = refused.json()["error"]
+        assert (error["type"], error["code"]) == ("rate_limit_error", "budget_exceeded")
+        assert "300 of 200 tokens" in error["message"]
+        assert refused.headers["retry-after"] == str(12 * 3600)  # 到本地零点
+        assert refused.headers["x-should-retry"] == "false"
+    assert len(fake_api.chat_requests) == sent  # 没转发
+    assert len(system.db.get_turns("alice")) == turns
+    for token in (PLAIN_TOKEN, ADMIN_TOKEN):
+        assert _chat(http, token, user="alice", headers=one).status_code == 200
+    assert system.ledger.key_usage("2026-11-24") == [
+        {"key": "metered", "tokens": 300, "calls": 2, "unmetered": 0}
+    ]
+
+    # 重启：这个进程自己记的没有了，账本里的还在
+    again = MemoryProxy(system, http_client=fake_api.client(), mode="l1")
+    reasons: list[str] = []
+    again.on_throttle = reasons.append  # 开了 /metrics 时是 Metrics.throttled（第十轮体检 Q18）
+    with pytest.raises(ProxyError) as caught:
+        again.complete({"messages": [{"role": "user", "content": "hi"}]}, {}, _metered())
+    assert caught.value.status == 429 and caught.value.body["error"]["code"] == "budget_exceeded"
+    assert reasons == ["budget"]
+
+    monkeypatch.setattr(proxy_module, "_now", lambda: noon + timedelta(days=1))
+    assert _chat(http, BUDGET_TOKEN, user="alice", headers=one).status_code == 200  # 第二天
+    assert system.ledger.key_tokens("metered", "2026-11-25") == 150
+    assert list(proxy._spent) == [("metered", "2026-11-25")]  # 昨天的不留
+
+
+def _metered() -> Principal:
+    principal = Keys.parse(BUDGETS).resolve(BUDGET_TOKEN)
+    assert principal is not None and principal.max_daily_tokens == 200
+    return principal
+
+
+def test_a_daily_budget_counts_on_when_the_ledger_cannot_be_written(
+    budgeted: Budgeted, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """账本写不进去（被别的进程锁着）：回答照样返回，只记警告；这个进程自己记的数照常算，预算
+    照样拦得住（重启之后才丢）。"""
+    http, _, _, system = budgeted
+
+    def locked(*args: Any, **kwargs: Any) -> None:
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(system.ledger, "add_key_usage", locked)
+    with caplog.at_level(logging.WARNING, logger="cuemem.api.proxy"):
+        for _ in range(2):
+            assert _chat(http, BUDGET_TOKEN).status_code == 200
+    assert sum("metered" in r.getMessage() for r in caplog.records) == 2
+    assert system.ledger.key_tokens("metered", datetime.now().date().isoformat()) == 0
+    assert _chat(http, BUDGET_TOKEN).status_code == 429
+
+
+def test_a_budgeted_stream_is_counted_without_showing_the_usage_chunk(
+    budgeted: Budgeted,
+) -> None:
+    """有每日预算的令牌的流式请求：调用方没写 stream_options.include_usage 时代理替它写（不然
+    流里没有用量，数不了），上游多发的那个只有用量的块（choices 是空的）不转给调用方，别的行
+    原样。调用方自己要了用量时原样转给它。/v1/responses 的流照旧在结束事件里带用量。"""
+    http, _, fake_api, system = budgeted
+    today = datetime.now().date().isoformat()
+    plain = _chat(http, PLAIN_TOKEN, stream=True)
+    assert "stream_options" not in fake_api.chat_requests[-1]
+    assert '"choices": []' in plain.text  # 假上游总发用量的块：没有预算的令牌原样转发
+
+    streamed = _chat(http, BUDGET_TOKEN, stream=True)
+    assert streamed.status_code == 200
+    assert fake_api.chat_requests[-1]["stream_options"] == {"include_usage": True}
+    kept = [line for line in plain.text.split("\n\n") if '"choices": []' not in line]
+    assert streamed.text == "\n\n".join(kept)
+    assert '"usage"' not in streamed.text and streamed.text.endswith("data: [DONE]\n\n")
+    assert system.ledger.key_tokens("metered", today) == 13  # 假上游的流报 10 + 3
+
+    options = {"include_usage": True, "x": 1}
+    asked = _chat(http, BUDGET_TOKEN, stream=True, stream_options=options)
+    assert fake_api.chat_requests[-1]["stream_options"] == options
+    assert asked.text == plain.text  # 调用方要了：用量的块照常转给它
+    declined = {"include_usage": False, "x": 1}
+    _chat(http, BUDGET_TOKEN, stream=True, stream_options=declined)
+    assert fake_api.chat_requests[-1]["stream_options"] == options  # 别的选项留着
+    assert system.ledger.key_tokens("metered", today) == 39
+
+    events = _chat(http, BUDGET_TOKEN, path="/v1/responses", stream=True)
+    assert events.status_code == 200
+    last = json.loads(events.text.strip().split("\n\n")[-1].split("data: ", 1)[1])
+    assert last["type"] == "response.completed"
+    assert last["response"]["usage"]["total_tokens"] == 13
+    assert system.ledger.key_usage(today) == [
+        {"key": "metered", "tokens": 52, "calls": 4, "unmetered": 0}
+    ]
+
+
+def test_a_budgeted_stream_the_caller_stops_is_charged_an_estimate(budgeted: Budgeted) -> None:
+    """第十轮复审（Q19）：用量的块排在回答的最后一块之后。读完回答就断开的调用方以前一个 token
+    也不记（unmetered、0 个），每日预算拦不住它。现在这样的流按估计数记（转发的请求体与已经收到
+    的回答里的文字），到了预算照样 429；读完的流照旧按上游报的数。没有预算的令牌不估计。"""
+    _, proxy, fake_api, system = budgeted
+    today = datetime.now().date().isoformat()
+    question = "What is my PIN? " + "Please answer in one short sentence. " * 12
+    body = {"model": "qwen3.8-flash", "stream": True, "user": "alice"}
+    body["messages"] = [{"role": "user", "content": question}]
+
+    def stop_after_the_answer(principal: Principal | None) -> str:
+        status, chunks, _ = proxy.stream(dict(body), {"x-cuemem-session": "s1"}, principal)
+        assert status == 200
+        seen = b""
+        for line in chunks:
+            seen += line
+            if b"1234" in line:  # 回答的最后一块：不等用量的块就断开
+                break
+        chunks.close()  # type: ignore[attr-defined]
+        return seen.decode()
+
+    assert "usage" not in stop_after_the_answer(_metered())
+    [row] = system.ledger.key_usage(today)
+    assert (row["calls"], row["unmetered"]) == (1, 1)
+    # 请求体里 450 来个 ASCII 字符的问题、回答 16 个：三个字符一个 token
+    assert len(question) // 3 <= row["tokens"] <= len(question) // 3 + 40
+    assert proxy._spent == {("metered", today): row["tokens"]}
+    sent = len(fake_api.chat_requests)
+    stop_after_the_answer(_metered())  # 第二次开始之前还没到 200
+    with pytest.raises(ProxyError) as caught:
+        proxy.stream(dict(body), {"x-cuemem-session": "s1"}, _metered())
+    assert caught.value.status == 429 and caught.value.body["error"]["code"] == "budget_exceeded"
+    assert len(fake_api.chat_requests) == sent + 1
+    usage = [r for r in system.ledger.summary() if r["role"].startswith("proxy")]
+    assert [(r["role"], r["calls"], r["input_tokens"]) for r in usage] == [
+        ("proxy-unmetered", 2, 0)  # 成本的账本照旧：没计量的记 0，估计数只进预算
+    ]
+
+    # 没有预算的令牌：停下的流不估计、不建这个令牌的行
+    stop_after_the_answer(Keys.parse(BUDGETS).resolve(PLAIN_TOKEN))
+    assert [r["key"] for r in system.ledger.key_usage(today)] == ["metered"]
+
+
+def test_rough_tokens_counts_text_and_not_image_bytes() -> None:
+    """估计 token 数：ASCII 三个字符一个，别的字符一个算一个，data URL 的图片算固定的数。"""
+    rough = proxy_module._rough_tokens
+    assert rough("abcdef") == 2 and rough("你好吗") == 3 and rough("") == 0
+    image = {"type": "image_url", "image_url": {"url": "data:image/png;base64," + "A" * 90000}}
+    body = {"model": "m", "n": 1, "messages": [{"role": "user", "content": [image]}]}
+    assert rough(body) == 1 + 2 + 3 + proxy_module.IMAGE_TOKENS  # "m"、"user"、"image_url"
+
+
+def test_keys_without_a_daily_budget_forward_the_same_bytes_and_keep_no_table(
+    budgeted: Budgeted,
+) -> None:
+    """没写 max_daily_tokens 的令牌、管理令牌：转发的请求与以前逐字节相同（流式不加
+    stream_options），账本里没有 key_usage 这张表；有预算的令牌的非流式请求体也不变。"""
+    http, proxy, fake_api, system = budgeted
+    body = {**EXPENSIVE, "temperature": 0.3, "tools": [{"type": "function", "function": {}}]}
+    for extra in ({}, {"stream": True}):
+        sent = []
+        for token in (ADMIN_TOKEN, PLAIN_TOKEN):
+            assert _chat(http, token, **body, **extra).status_code == 200
+            sent.append(json.dumps(fake_api.chat_requests[-1], sort_keys=True))
+        assert sent[0] == sent[1] and "stream_options" not in sent[0]
+    assert system.ledger.key_tokens("plain", datetime.now().date().isoformat()) == 0
+    assert system.ledger.key_usage(datetime.now().date().isoformat()) == []
+    assert _tables(system) >= {"usage"} and "key_usage" not in _tables(system)
+    assert proxy._spent == {}
+
+    assert _chat(http, BUDGET_TOKEN, **body).status_code == 200
+    assert json.dumps(fake_api.chat_requests[-1], sort_keys=True) == sent[0].replace(
+        ', "stream": true', ""
+    )
+    assert "key_usage" in _tables(system)  # 第一次记有预算的令牌时才建
+
+
 def test_key_limits_are_validated() -> None:
     """rate_per_minute、max_output_tokens 是正整数；models 不能是空列表，也不能有空的名字。"""
     for entry, problem in (
@@ -1154,6 +1474,8 @@ def test_key_limits_are_validated() -> None:
         ("models: qwen3.8-flash", "models"),
         ("max_concurrent: 0", "max_concurrent"),
         ("max_concurrent: '4'", "max_concurrent"),
+        ("max_daily_tokens: 0", "max_daily_tokens"),
+        ("max_daily_tokens: '5'", "max_daily_tokens"),
     ):
         with pytest.raises(AccessKeysError) as caught:
             Keys.parse(_keys(f"name: a, token: t, scopes: [{{user: a}}], {entry}"))
@@ -1468,6 +1790,8 @@ def test_ui_contacts_no_third_party_by_default(
         assert config["analytics_enabled"] is False
         assert [s for s in config["stylesheets"] if s.startswith(("http://", "https://"))] == []
         assert "fonts.googleapis.com" not in page and "fonts.gstatic.com" not in page
+        # 有界面时根路径还是 Gradio 的页面，不是没有界面时的那页 JSON（第十轮体检 Q9）
+        assert page.lstrip().lower().startswith("<!doctype html") and '"ui_hint"' not in page
 
         monkeypatch.setenv("GRADIO_ANALYTICS_ENABLED", "True")  # 运营者自己打开
         assert build_ui(service).analytics_enabled is True
