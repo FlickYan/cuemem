@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import re
 import socket
 import subprocess
 import sys
@@ -501,7 +502,8 @@ def test_a_mistyped_hook_command_does_not_block(args: list[str]) -> None:
     assert result.exit_code == 0 and result.stdout == ""
     assert result.stderr.startswith("cuemem hook：") and "退出码 0" in result.stderr
     shown = runner.invoke(app, ["hook", "recall", "--help"])
-    assert shown.exit_code == 0 and "--capture" in shown.stdout
+    # 有颜色的终端（CI）里帮助的选项名中间夹着 ANSI 转义
+    assert shown.exit_code == 0 and "--capture" in re.sub(r"\x1b\[[0-9;]*m", "", shown.stdout)
     assert runner.invoke(app, ["keys", "--no-such-option"]).exit_code == 2
 
 
