@@ -158,11 +158,11 @@ delete_all(memory, user_id="alice")  # 记忆与 Claude 的文件一起删（mem
 | `SessionStart` | `cuemem hook profile` | 把画像放进上下文（`<memory>` 块，最多 4,000 个字符）。只读：不开 run |
 | `UserPromptSubmit` | `cuemem hook recall --capture` | 按这句话想起一次，输出 `<memory>` 证据块（带 `max_chars` 的 `context()`，缺省 8,000，排除当前会话）；加了 `--capture` 时再把这句话存下。空的话与 `/` 开头的命令跳过 |
 | `Stop` | `cuemem hook capture` | 存下助手的最后一段回答（`--no-assistant` 时不存） |
-| `SessionEnd` | `cuemem hook capture --end` | 结束这个会话的 run，整段对话交给抽取 |
+| `SessionEnd` | `cuemem hook capture --end --timeout 4` | 结束这个会话的 run，整段对话交给抽取 |
 
-- **配置**：每一项是 `"type": "command"`、`"timeout": 10`（`SessionEnd` 是 5，它同时把 Claude Code 给这个事件的 1.5 秒放宽）。钩子自己的时限是 `--timeout 8` 秒，管整个钩子、不是每个请求，所以它在 Claude Code 取消它之前结束。
+- **配置**：每一项是 `"type": "command"`、`"timeout": 10`（`SessionEnd` 是 5，它同时把 Claude Code 给这个事件的 1.5 秒放宽）。钩子自己的时限是 `--timeout`，缺省 8 秒，管整个钩子、不是每个请求；`SessionEnd` 那一项写了 `--timeout 4`。所以每个钩子都在 Claude Code 取消它之前结束。
 - **身份与地址**：设 `CUEMEM_HOOK_USER`（必填，没有它钩子什么都不做），可选 `CUEMEM_HOOK_AGENT`（例如每个项目一个）、`CUEMEM_URL`（缺省 `http://127.0.0.1:7860`）与 `CUEMEM_API_TOKEN`，设在启动 Claude Code 的那个 shell 里，不要写进会提交的配置文件。令牌用限定作用域的（`cuemem keys add <名字> --user <id>`），不用管理令牌。这几个值也可以用 `--user`、`--agent`、`--url` 给。设了 `HTTP_PROXY`、却没有给 127.0.0.1 设 `NO_PROXY` 时，钩子与任何 `MemoryClient` 一样连不上本机的 serve。
-- **只放行、不拦截**：任何出错（服务没开、令牌不对、超时、输入不是 JSON，连写错的选项也算）都是退出码 0、标准输出为空，因为退出码 2 在 `UserPromptSubmit` 上会拦下用户的话，在 `Stop` 上会让助手停不下来。`--debug` 在 stderr 上写一行原因（不含令牌），Claude Code 的调试日志里看得到。出于同样的原因，不带子命令的 `cuemem hook` 什么都不打印，用 `--help`。
+- **只放行、不拦截**：任何出错（服务没开、令牌不对、超时、输入不是 JSON，连写错的选项也算）都是退出码 0、标准输出为空，因为退出码 2 在 `UserPromptSubmit` 上会拦下用户的话，在 `Stop` 上会让助手停不下来。`--debug` 在 stderr 上写一行原因（不含令牌），Claude Code 的调试日志里看得到。写错的选项与不带子命令的 `cuemem hook` 在读到 `--debug` 之前就被拒绝，所以总是在 stderr 上写这一行（退出码仍是 0、标准输出为空）；用法看 `--help`。
 - **输出**：只有纯文本，就是记忆代理与 `context()` 给出的那段带引用说明的 `<memory>` 块，从不输出控制字段。Claude Code 给钩子输出的上限是 10,000 个字符，所以 `--max-chars` 限在 1,000 到 9,999 之间。Claude Code 把钩子注入的上下文留在对话记录里，每句话加一块，长的会话里越积越多：长会话用小一些的 `--max-chars`（例如 3,000）。
 - **一个会话是一个 run**（`cc-` 加 Claude Code 的会话 ID）：用户的话与最后的回答写入之后马上能检索，事实要到会话结束、或者在服务端闲置 30 分钟之后才抽取。想起时排除当前会话自己的对话片段（模型本来就看得到），所以压缩（compaction）之后，在会话结束之前想不起它们。
 - **存下的是什么**：用户的话，以及 `Stop` 时助手的最后一段回答，各截到 `--max-turn-chars`（8,000）。回答里可能有仓库里的代码与密钥，`--no-assistant` 不存它。用户的话或回答里落单的代理项（从表情符号中间截断的文字）在想起与写入之前换成 U+FFFD。想起失败而加了 `--capture` 时，这句话照样存下。
@@ -171,7 +171,7 @@ delete_all(memory, user_id="alice")  # 记忆与 Claude 的文件一起删（mem
 
 ## MCP 客户端的配置文件
 
-MCP Server（stdio 的 `cuemem mcp`，或 `cuemem serve` 的 `/mcp`；工具、请求头与错误见[接口参考](api.md#mcp-server)）可以用 `claude mcp add` 这样的命令登记，也可以写进客户端的配置文件。下面的文件在 2026-11 对照各客户端自己的文档核对过；格式是客户端定的、会跟着它们变，某一项不被接受时以链接里的文档为准。`tests/test_docs_mcp_snippets.py` 保证这些代码块里 `cuemem` 的参数一直有效。
+MCP Server（stdio 的 `cuemem mcp`，或 `cuemem serve` 的 `/mcp`；工具、请求头与错误见[接口参考](api.md#mcp-server)）可以用 `claude mcp add` 这样的命令登记，也可以写进客户端的配置文件。下面的文件在 2026-11 对照各客户端自己的文档核对过（VS Code 的在 2026-12-02 又看了一次）；格式是客户端定的、会跟着它们变，某一项不被接受时以链接里的文档为准。`tests/test_docs_mcp_snippets.py` 保证这些代码块里 `cuemem` 的参数一直有效。
 
 ### stdio：Claude Code、Cursor、Claude Desktop
 
@@ -244,7 +244,7 @@ Cursor 不写 `type`，变量写成 `${env:NAME}`：
 
 ### VS Code
 
-`.vscode/mcp.json`（[文档](https://code.visualstudio.com/docs/copilot/reference/mcp-configuration)）最外层的键是 `servers`，每一项都有 `type`：
+`.vscode/mcp.json`（[文档](https://code.visualstudio.com/docs/copilot/reference/mcp-configuration)）最外层的键是 `servers`，每一项都有 `type`。2026-12-02 读到的这一页把这种 `servers` 写法归在 VS Code 的 Local harness（由编辑器管理的配置）之下，并标为已弃用（写着 2027 年 2 月移除）；新的配置它建议写在工作区根目录的 `.mcp.json` 里，最外层的键是 `mcpServers`。文件名与键和上面 Claude Code 的写法相同，但各项的字段没有对照 VS Code 给那个文件的 schema 核对过，新配置以那一页为准。下面的写法用于已有的 `.vscode/mcp.json`：
 
 ```json
 {

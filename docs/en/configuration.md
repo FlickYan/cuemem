@@ -10,7 +10,7 @@ API keys are not configuration: they live in environment variables or in the `.e
 
 Four layers, later ones winning; nested sections are merged key by key:
 
-1. **The config file**: the packaged `src/cuemem/configs/default.yaml` (DeepSeek + Qwen). The `CUEMEM_CONFIG` variable (or `load_settings(config_path)`) names a file that is read **instead of** it, not on top of it, so that file has to be complete: its own `providers`, `models` and `roles`. To change a few things, write a preset.
+1. **The config file**: the packaged `src/cuemem/configs/default.yaml` (DeepSeek + Qwen). The `CUEMEM_CONFIG` variable (or `load_settings(config_path)`) names a file that is read **instead of** it, not on top of it, so that file has to be complete: its own `providers`, `models` and `roles`, and every other section whose packaged value it relies on. A section the file leaves out takes the built-in default of the code, not the packaged file's value: `rerank.provider`, `embedding.provider` and `multimodal_embedding.provider` are `qwen` (loading fails when `embedding` or `rerank` names a provider the file does not define, so set both; `rerank: {provider: null}` goes without a reranker), `consolidation.fallback_model` is `deepseek-flash`, and `embedding` is `text-embedding-v4` with `sparse: true`, where the packaged file sets `qwen3.7-text-embedding` and `sparse: false`. To change a few things, write a preset.
 2. **A preset**: `cuemem --preset <name or path>`, the `CUEMEM_PRESET` variable or `Memory(preset=...)`. A name is one of the packaged presets (`openai`, `ollama`, `deepseek`, `qwen`); anything else is the path of a YAML file. It is deep-merged over the config file, so **whatever a preset does not set keeps the DeepSeek + Qwen default**.
 3. **Environment variables**: `CUEMEM_<SECTION>__<FIELD>`, nested with double underscores, for example `CUEMEM_ROLES__READER__MODEL=qwen3.8-flash` or `CUEMEM_LLM_CACHE_MODE=off`. They can also go in the `.env` file of the data directory; a variable already set in the shell wins over `.env`.
 4. **`Memory(config={...})`**: a nested dict (or a `Settings` object) from Python, for example `Memory(config={"retrieval": {"naive_k": 5}})`.
@@ -25,7 +25,7 @@ Unknown keys are treated differently by layer. A `Memory(config=...)` dict raise
 
 ## Fields
 
-Defaults are the values in force with no preset. For `providers`, `models` and `roles`, whose entries you name yourself, the default column is the value of a field you leave out.
+Defaults are the values in force with the packaged config file and no preset. For `providers`, `models` and `roles`, whose entries you name yourself, the default column is the value of a field you leave out.
 
 ### Top-level fields (`Settings`)
 

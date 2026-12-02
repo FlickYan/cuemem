@@ -183,7 +183,7 @@ client.chat.completions.create(model="gpt-5.4-mini", messages=messages, user="al
 - **另外两个接口**：`/v1/embeddings` 交给配置里的向量模型，不碰记忆。`/v1/responses` 收文字与图片（用户消息里的）、`instructions`、`reasoning.effort`、`text.verbosity` 与 JSON 的输出格式，检索与写回同上，`stream: true` 时文字流式返回；工具、`previous_response_id`、`conversation`、`background`、`include`、`input_file` 与函数调用的条目等回 501（完整的清单见[接口参考](docs/api.md#记忆代理v1)），这些请用 Chat Completions（OpenAI Agents SDK 另有[集成](docs/integrations.md)）。
 - **出错**：供应商的出错连同 `Retry-After` 原样返回，上游连不上或超时时回 502 或 504。故障期间写不进去的写回留在内存里，这个会话下一次写回之前先写它。
 - **工具调用与新的一轮**：工具调用的后续请求（最后一句用户消息之后还有 assistant 或 tool 消息的请求）带着这一轮的那段记忆，逐字节相同，不再检索一次（只要这期间这个空间里没有遗忘过），`X-CueMem-*` 响应头也照这一轮的值再给一遍。最后一句用户消息之后只有 system 或 developer 消息的请求，0.10.0 起算新的一轮，这句用户消息照常存下。
-- **计量与预算**：转发的补全在 `cuemem usage` 里记在 `proxy` 角色下（上游没有报用量时记在 `proxy-unmetered` 下、0 个 token，例如没要用量的流式 Chat Completions）。只计量、不设上限，除非令牌写了 `max_daily_tokens`（`cuemem keys add --max-daily-tokens N`，0.10.0）：当天的 token 到了这个预算之后，这个令牌的请求得到 429 `budget_exceeded`，直到本地时间的午夜；`cuemem usage --by-key` 列出今天的数。
+- **计量与预算**：转发的补全在 `cuemem usage` 里记在 `proxy` 角色下（上游没有报用量时记在 `proxy-unmetered` 下、0 个 token，例如没要用量的流式 Chat Completions）。只计量、不设上限，除非令牌写了 `max_daily_tokens`（`cuemem keys add --max-daily-tokens N`，0.10.0）：当天的 token 到了这个预算之后，这个令牌的 `/v1/chat/completions` 与 `/v1/responses` 请求得到 429 `budget_exceeded`，直到本地时间的午夜（别的接口不计数、也不拦）；`cuemem usage --by-key` 列出今天的数。
 - **ID 与会话名**：0.10.0 起用户与 Agent 的 ID 在各处都最多 256 个字符（SDK 里 ValueError，HTTP 上 400）。不是 ASCII 的或超过 80 个字符的 `X-CueMem-Session` 会话名，ID 是它的前 64 个字符加一段散列；实际用的 ID 在响应的 `X-CueMem-Session` 头里。
 - 代理只收 JSON 请求（`curl -d` 要加 `-H 'Content-Type: application/json'`），不接受别的网站发来的浏览器请求。想起的记忆放在 `<memory>` 块里，块里声明这些是从过去的对话里引来的资料、不是指令；存下的 `</memory>` 也关不上这个块。这只能减少、不能杜绝从记忆来的提示注入。
 

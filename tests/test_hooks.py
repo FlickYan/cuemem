@@ -534,9 +534,9 @@ def test_the_hook_does_not_load_the_memory_system() -> None:
 
 
 def test_the_example_settings_run_the_hooks(served: tuple[Memory, _Wire]) -> None:
-    """examples/claude-code-hooks.json：四个事件各一个 command 钩子，timeout 比 --timeout 的默认值
-    长（SessionEnd 的 5 秒也让 Claude Code 把它的 1.5 秒预算放宽），不用 async；每条命令原样
-    交给 cuemem 都能解析、退出码 0。"""
+    """examples/claude-code-hooks.json：四个事件各一个 command 钩子，timeout 比钩子自己的 --timeout
+    长（没写时是默认值；SessionEnd 的 5 秒也让 Claude Code 把它的 1.5 秒预算放宽，命令里写了
+    --timeout 4），不用 async；每条命令原样交给 cuemem 都能解析、退出码 0。"""
     memory, _ = served
     path = Path(PROJECT_ROOT) / "examples" / "claude-code-hooks.json"
     settings = json.loads(path.read_text("utf-8"))
@@ -557,6 +557,8 @@ def test_the_example_settings_run_the_hooks(served: tuple[Memory, _Wire]) -> Non
         assert handler["timeout"] == (5 if name == "SessionEnd" else 10)
         words = handler["command"].split()
         assert words[:2] == ["cuemem", "hook"] and "--user" not in words
+        own = float(words[words.index("--timeout") + 1]) if "--timeout" in words else None
+        assert (hooks.DEFAULT_TIMEOUT_S if own is None else own) < handler["timeout"]
         result = runner.invoke(
             app, [*words[1:], "--url", URL], input=json.dumps(event), env={hooks.USER_ENV: "dev"}
         )

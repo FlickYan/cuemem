@@ -195,7 +195,7 @@ N12 之后的第二轮体检补上了 Mem0 兼容的其余部分与多租户（D
 | 补上的能力 | 照着谁 | CueMem 的做法与不同 | 位置 | 决策 |
 |---|---|---|---|---|
 | 导入聊天记录 | ChatGPT 与 Claude 的数据导出 | `cuemem import --from chatgpt\|claude` 读导出的 zip、解压出的目录或 `conversations.json`：一个对话一个会话（ID 由对话的 ID 算出），只要用户与助手说的文字（图片、附件、工具调用与思考过程只计数、不导入），重复导入只加新的发言，改写过的对话报告出来。`--url` 经正在运行的服务导入，`--batch` 让大的导入可以续传。两家都没有公布导出的格式，测试只用了合成的样例 | `portable.py`、`cli.py` | D-077 |
-| 编码助手的钩子 | Claude Code 的钩子 | `cuemem hook profile \| recall \| capture`：每句话由控制器想起一次，输出带引用说明的 `<memory>` 块，不超过 Claude Code 的 10,000 个字符（`context(max_chars=)`，排除当前会话），用户的话与最后的回答写进一个 run，任何出错都是退出码 0、没有输出 | `hooks.py`、`cli.py`、`examples/claude-code-hooks.json` | D-077 |
+| 编码助手的钩子 | Claude Code 的钩子 | `cuemem hook profile \| recall \| capture`：每句话由控制器想起一次，输出带引用说明的 `<memory>` 块，不超过 Claude Code 的 10,000 个字符（`context(max_chars=)`，排除当前会话），用户的话与最后的回答写进一个 run，任何出错都是退出码 0、标准输出为空 | `hooks.py`、`cli.py`、`examples/claude-code-hooks.json` | D-077 |
 | 运行指标 | Prometheus 的文本格式 | 要显式打开的 `GET /metrics`，只给管理令牌：请求数、耗时、按原因分的拒绝次数、会话、写回、抽取任务与 LLM 调用，标签的取值出自封闭的集合（没有用户、空间、令牌名与路径），没有新的依赖 | `api/metrics.py` | D-077 |
 | 按令牌的每日预算 | — | 限定作用域的令牌上的 `max_daily_tokens`：记忆代理替这个令牌转发的 token 按天累计，超出预算的请求得到 429 `budget_exceeded`。数的是 token 不是钱，只数经 `/v1/chat/completions` 与 `/v1/responses` 的 | `api/proxy.py`、`llm/ledger.py`、`api/auth.py` | D-077 |
 | 记忆用什么语言写 | — | `Memory(language=…)` / `consolidation.language`：`"auto"` 让抽取模型跟用户的语言，或者写一个语言名；缺省的规则（按汉字比例写成中文或英文）与它的请求不变。模型是否照做没有实测 | `write/extract.py`、`config.py`、`sdk.py` | D-077 |
@@ -219,4 +219,4 @@ N12 之后的第二轮体检补上了 Mem0 兼容的其余部分与多租户（D
 4. **预设的验证**：OpenAI 与 Ollama 预设只做了离线测试，没有在真实模型上跑评测；巩固的相似度阈值是按通义向量调的，换向量模型后可能要重调。
 5. **记忆的过期**：Mem0 的 `metadata`、filters 与 `expiration_date` 已经补上（第二轮体检，D-069）；第五轮体检起（D-072）过期也在 `answer()`、记忆代理、MCP 与 HTTP 的 recall、画像、对话 Agent 与各集成里生效，第七轮（D-074）起浏览的接口与 `cuemem ask` 也不给（`cuemem inspect` 标出来）；在这些召回的地方过期的记忆不再占召回的名额（SDK 的 `search` 仍在检索之后过滤），`CUEMEM_EXPIRED_RETENTION_DAYS` 可以把它们真的删掉。第八轮（D-075）起实体列表不再给出只有过期的事实提到的实体；Supermemory 那样自动认出临时事实、让它过期的还没有。
 6. **面向开发者的英文文字**：命令行的提示、核心模块抛出的大部分异常（包括 `/api` 的报错）与 SDK 的大部分文档字符串是中文，这一点有意不改；另写了一份英文的接口参考（[docs/en/api.md](en/api.md)，中文版 [docs/api.md](api.md)，D-069）。SDK 自己的报错、`/api/v1`、记忆代理、MCP 工具与界面是英文（N12 之后的体检，D-068）。
-7. **正式发布**：CueMem 还没有发布到 PyPI，从 GitHub 安装（`pip install "cuemem @ git+https://github.com/FlickYan/cuemem"`）；PyPI 上名叫 cuemem 的包不是这个项目（D-071）。第八轮体检起每合入一轮升一次版本号（那一轮是 0.8.0，第九轮之后是 0.9.0，D-076，第十轮之后是 0.10.0，D-077），合并之后在 GitHub 上打 `vX.Y.Z` 标签，安装时可以固定在审过的版本上；这一轮的决策记录就是发布说明（D-075）。
+7. **正式发布**：CueMem 还没有发布到 PyPI，从 GitHub 安装（`pip install "cuemem @ git+https://github.com/FlickYan/cuemem"`）；PyPI 上名叫 cuemem 的包不是这个项目（D-071）。第八轮体检起每合入一轮升一次版本号（那一轮是 0.8.0，第九轮之后是 0.9.0，D-076，第十轮之后是 0.10.0，D-077），合并之后由维护者在 GitHub 上打 `vX.Y.Z` 标签（写这段话时远端只有 `v0.8.0`），标签有了之后安装时可以固定在审过的版本上；这一轮的决策记录就是发布说明（D-075）。

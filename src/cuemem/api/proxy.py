@@ -67,7 +67,8 @@ max_completion_tokens 不超过它，并且总按这个模型在目录里的写�
 没有这张表），到了预算之后的请求 429（rate_limit_error，code 是 budget_exceeded，Retry-After 是
 到本地零点的秒数），在检索、开会话与转发之前。数的是 token 不是钱：目录里的标价币种不一、有
 错峰系数。请求开始之前查，已经在路上的请求（最多 max_concurrent 个）还会用掉一些，可能超出。
-每次查都读账本：重启之后、与同一个数据目录上的另一个进程（cuemem serve 与 cuemem proxy）合计；
+每次查都读账本：重启之后还在，与写同一个账本文件的另一个进程合计（同一个数据目录上的 cuemem serve
+与 cuemem proxy，要设了 CUEMEM_ALLOW_SHARED_DB=1 才开得起来）；
 账本写不进去时只按这个进程自己记的数算。这种令牌的流式请求由代理加上 stream_options:
 {"include_usage": true}（不然数不了），上游多发的那个只有用量的块不转给没要它的调用方；不认
 stream_options 的上游会因此回 400。管不到的：/v1/embeddings、/api、/api/v1、/mcp，与这个令牌

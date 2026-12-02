@@ -10,7 +10,7 @@ API Key 不属于配置：它们放在环境变量或数据目录的 `.env` 里�
 
 四层，后面的覆盖前面的；嵌套的段逐个键合并：
 
-1. **配置文件**：随包发布的 `src/cuemem/configs/default.yaml`（DeepSeek + Qwen）。环境变量 `CUEMEM_CONFIG`（或 `load_settings(config_path)`）指定的文件是**代替**它，不是叠加在它上面，所以那个文件必须完整：自己的 `providers`、`models` 与 `roles`。只想改几处时，写预设。
+1. **配置文件**：随包发布的 `src/cuemem/configs/default.yaml`（DeepSeek + Qwen）。环境变量 `CUEMEM_CONFIG`（或 `load_settings(config_path)`）指定的文件是**代替**它，不是叠加在它上面，所以那个文件必须完整：自己的 `providers`、`models` 与 `roles`，以及它要沿用随包文件取值的其余各段。文件里没写的段取代码里内置的默认值，不是随包文件里的值：`rerank.provider`、`embedding.provider` 与 `multimodal_embedding.provider` 是 `qwen`（`embedding` 或 `rerank` 指向文件里没有定义的供应商时加载就报错，所以两段都要写；不要重排时写 `rerank: {provider: null}`），`consolidation.fallback_model` 是 `deepseek-flash`，`embedding` 是 `text-embedding-v4`、`sparse: true`，而随包文件写的是 `qwen3.7-text-embedding` 与 `sparse: false`。只想改几处时，写预设。
 2. **预设**：`cuemem --preset <名字或路径>`、环境变量 `CUEMEM_PRESET` 或 `Memory(preset=...)`。名字是随包发布的预设之一（`openai`、`ollama`、`deepseek`、`qwen`）；其他的值当作 YAML 文件的路径。它深度合并在配置文件之上，所以**预设没有设的东西仍是 DeepSeek + Qwen 的默认值**。
 3. **环境变量**：`CUEMEM_<段>__<字段>`，嵌套用两个下划线，例如 `CUEMEM_ROLES__READER__MODEL=qwen3.8-flash`、`CUEMEM_LLM_CACHE_MODE=off`。也可以写在数据目录的 `.env` 里；shell 里已经设了的变量优先于 `.env`。
 4. **`Memory(config={...})`**：Python 里传的嵌套字典（或 `Settings` 对象），例如 `Memory(config={"retrieval": {"naive_k": 5}})`。
@@ -25,7 +25,7 @@ API Key 不属于配置：它们放在环境变量或数据目录的 `.env` 里�
 
 ## 字段
 
-默认值是不用预设时实际生效的值。`providers`、`models`、`roles` 里的条目由你自己命名，它们的默认值一栏是某个字段不写时的值。
+默认值是用随包的配置文件、不用预设时实际生效的值。`providers`、`models`、`roles` 里的条目由你自己命名，它们的默认值一栏是某个字段不写时的值。
 
 ### 顶层字段（`Settings`）
 

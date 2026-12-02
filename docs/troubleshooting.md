@@ -27,7 +27,7 @@
 | `数据库 <path> 正被另一个进程使用（pid <N>，<command>）…`，或者 `向量库 <path> 正被另一个进程使用…`（`StorageLockedError`） | 一个数据库同一时间只能由一个进程打开，用 Qdrant 服务端时也一样。`cuemem serve` 或别的进程拿着它时，第二个进程（SDK 的 `Memory()`、stdio 的 `cuemem mcp`、`cuemem ingest`、`import`、`reindex`……）被拒绝 | 停掉信息里点名的那个进程，或者经它来访问：`MemoryClient`、`/api/v1`、`/mcp`，导入用 `cuemem import --url http://127.0.0.1:7860`。只读的命令（`export`、`spaces`、`inspect`、`doctor`、`keys`、`usage`）在 serve 运行时照样能用。`CUEMEM_ALLOW_SHARED_DB=1` 关掉这把锁，风险自负 |
 | Claude Code 的钩子（`cuemem hook …`）什么都没做 | 钩子出错时一律放行：任何失败都是退出码 0、不输出，免得挡住 Claude Code。常见的原因：没设 `CUEMEM_HOOK_USER`；`CUEMEM_URL`（缺省 `http://127.0.0.1:7860`）上没有 `cuemem serve` 在回应；令牌不对；设了 `HTTP_PROXY` 却没有给 127.0.0.1 设 `NO_PROXY` | 给钩子的命令加 `--debug`：它往 stderr 写一行原因（见 [Claude Code 的钩子](integrations.md#claude-code-的钩子)） |
 | 本来要导入本地的库，`cuemem import` 却打印 `经 <url> 导入。` | 环境里设了 `CUEMEM_URL`（比如给钩子用的），这时 `cuemem import` 经那个服务导入 | 运行这条命令时去掉 `CUEMEM_URL` |
-| `MemoryClient` 连不上本机的服务（`MemoryAPIError`，`status` 是 None；连接被拒绝时 `code` 是 `unreachable`） | `base_url` 上没有服务在监听；或者设了 `HTTP_PROXY` 却没有给 127.0.0.1 设 `NO_PROXY`，请求发给了代理 | 启动 `cuemem serve`，或者把 127.0.0.1 加进 `NO_PROXY`。404 的信息里说 `base_url` 要是 `cuemem serve` 的根地址时，是地址里带了 `/api/v1` 这样的路径 |
+| `MemoryClient` 连不上本机的服务（`MemoryAPIError`，`status` 是 None；连接被拒绝时 `code` 是 `unreachable`） | `base_url` 上没有服务在监听；或者设了 `HTTP_PROXY` 却没有给 127.0.0.1 设 `NO_PROXY`，请求发给了代理 | 启动 `cuemem serve`，或者把 127.0.0.1 加进 `NO_PROXY`。404 的信息里说 `base_url` 要是 `cuemem serve` 的根地址时，是地址里带了 `/api`、`/v1` 这样的路径（末尾的 `/api/v1` 是认的，会被去掉），或者服务端较旧、没有这个接口 |
 
 ## 启动服务
 
@@ -47,7 +47,7 @@
 | `http://127.0.0.1:7860/` 显示的是带 `"ui": false` 的 JSON，不是界面 | 浏览器界面是可选依赖 `ui`，或者服务是加 `--no-ui` 启动的。0.10.0 之前这里是没有说明的 404 | `ui_hint` 字段写着是哪一种，以及这种安装方式下的安装命令。这段 JSON 还列出接口文档、健康检查与记忆接口在哪里 |
 | `/docs` 是空白页 | 它从 cdn.jsdelivr.net 加载 Swagger UI 5.34.1，带完整性校验，浏览器要连得上这个域名 | 用不需要联网的 `/openapi.json`，或者仓库里的 [docs/openapi-v1.json](openapi-v1.json) |
 | `/redoc` 回 404 | 0.9.0 起不再提供 | 用 `/docs` 或 `/openapi.json` |
-| 400 `Invalid host header: this server accepts only the host names it listens on and those in CUEMEM_ALLOWED_HOSTS.` | 请求的 Host 不是服务接受的，多半是经反向代理或别的主机名访问 | 把这些主机名写进 `CUEMEM_ALLOWED_HOSTS`（逗号分隔，可以写在 `.env` 里）；见[公网部署](deployment.md#公网部署) |
+| 400 `Invalid host header`（纯文本；`/api/v1` 下是 JSON 的出错，信息后面还有 `: this server accepts only the host names it listens on and those in CUEMEM_ALLOWED_HOSTS.`） | 请求的 Host 不是服务接受的，多半是经反向代理或别的主机名访问 | 把这些主机名写进 `CUEMEM_ALLOWED_HOSTS`（逗号分隔，可以写在 `.env` 里）；见[公网部署](deployment.md#公网部署) |
 | 点名某个用户、Agent 或空间时 403 | 限定作用域的令牌管不到它。别的网站发来的浏览器请求也是 403 | 换一个作用域包括这个用户与 Agent 的令牌（`cuemem keys list` 列出作用域） |
 | 400，说某个 ID `must be at most 256 characters` | 0.10.0 起用户与 Agent 的 ID 在各处都最多 256 个字符，`add` 与 `open_run` 的 `run_id` 也是 | 把很长的 ID（比如原样的 JWT）换算成短的 |
 | 413 | 请求体超过上限，读之前就拒绝：`/api`、`/v1` 与界面上传 64 MiB，导入 1 GiB，别处 8 MiB | 用 `CUEMEM_MAX_BODY_BYTES` 与 `CUEMEM_MAX_IMPORT_BYTES` 改上限；`cuemem import --url --batch N` 把很大的导入分批发 |
