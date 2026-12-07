@@ -275,6 +275,7 @@ class Kept:
     recalled: int
     epoch: int
     anchor: int
+    abstained: bool = False
 
 
 @dataclass
@@ -337,6 +338,7 @@ class Turn:
     reasons: list[str] = field(default_factory=list)
     recalled: int = 0  # 注入的记忆条数（画像、事实、对话片段）
     block: str = ""  # 注入的证据块
+    abstained: bool = False  # 低相似度弃权门控生效时 True
     epoch: int | None = None  # 想起之前这个空间删过几次发言（MemoryDB.turn_epoch，见 _write_back）
     released: bool = False  # 这次请求已经从 run.busy 里减掉（MemoryProxy._release）
     spec: ModelSpec | None = None  # 转发用的模型（目录里的一项）与它在账本里的别名（_meter）
@@ -361,6 +363,9 @@ class MemoryProxy:
         mode: RecallMode = "auto",
         idle_minutes: float = 30.0,
         unknown_model: UnknownModel | None = None,
+        silent_l0: bool | None = None,
+        min_confidence: float | None = None,
+        minimal_framing: bool | None = None,
         http_client: httpx2.Client | None = None,
         clock: Callable[[], float] = time.monotonic,
         max_open_runs: int | None = None,
@@ -374,7 +379,15 @@ class MemoryProxy:
         self.mode: RecallMode = mode
         self.idle_s = idle_minutes * 60
         # 不认识的模型：不给时照配置（proxy.unknown_model，默认 remap）
-        self.unknown_model: UnknownModel = unknown_model or system.settings.proxy.unknown_model
+        proxy_cfg = system.settings.proxy
+        self.unknown_model: UnknownModel = unknown_model or proxy_cfg.unknown_model
+        self.silent_l0: bool = proxy_cfg.silent_l0 if silent_l0 is None else silent_l0
+        self.min_confidence: float | None = (
+            proxy_cfg.min_confidence if min_confidence is None else min_confidence
+        )
+        self.minimal_framing: bool = (
+            proxy_cfg.minimal_framing if minimal_framing is None else minimal_framing
+        )
         # /v1/embeddings 直接用里面的向量器：调用方的文本不是记忆，不写进向量缓存（遗忘清不到）
         embedder = system.embedder
         self._embedder: TextEmbedder = (
@@ -842,8 +855,11 @@ class MemoryProxy:
             # 放进最后一句用户消息；它之后的消息（工具调用与结果等）原样接在后面。请求以用户
             # 消息结尾时后面没有东西，与以前逐字节相同
             messages, cut = upstream["messages"], turn.anchor + 1
+            tag = "user_memory_context" if self.minimal_framing else "memory"
             try:
-                upstream["messages"] = inject_evidence(messages[:cut], turn.block) + messages[cut:]
+                upstream["messages"] = (
+                    inject_evidence(messages[:cut], turn.block, tag=tag) + messages[cut:]
+                )
             except BaseException:
                 self._release(turn)
                 raise
@@ -972,6 +988,7 @@ class MemoryProxy:
             # 这一轮已经想起过、之后没有遗忘过：原样再用，不再检索
             turn.level, turn.reasons = kept.level, list(kept.reasons)
             turn.recalled, turn.block, turn.epoch = kept.recalled, kept.block, kept.epoch
+            turn.abstained = kept.abstained
             self._note(
                 turn.trace, "proxy_recall", level=turn.level, recalled=turn.recalled, reused=True
             )
@@ -984,6 +1001,9 @@ class MemoryProxy:
                 query,
                 mode=self.mode,
                 exclude=self._in_context(space, run.session_id, earlier),
+                silent_l0=self.silent_l0,
+                min_confidence=self.min_confidence,
+                minimal_framing=self.minimal_framing,
             )
         except Exception as exc:  # 想不起来不该让这一轮失败：不注入记忆，照常转发
             self._note(turn.trace, "proxy_recall_failed", **error_fields(exc))
@@ -994,8 +1014,16 @@ class MemoryProxy:
             self._recall_warned = {k for k in self._recall_warned if k[0] != space}
         turn.level, turn.reasons = evidence.level, evidence.reasons
         turn.recalled, turn.block = evidence.recalled, evidence.block
+        turn.abstained = bool(getattr(evidence, "abstained", False))
         run.kept = Kept(
-            digest, turn.block, turn.level, list(turn.reasons), turn.recalled, epoch, anchor
+            digest,
+            turn.block,
+            turn.level,
+            list(turn.reasons),
+            turn.recalled,
+            epoch,
+            anchor,
+            abstained=turn.abstained,
         )
         self._note(turn.trace, "proxy_recall", level=turn.level, recalled=turn.recalled)
 
@@ -2127,6 +2155,8 @@ def _headers(turn: Turn, model: str) -> dict[str, str]:
     }
     if turn.run is not None:
         out["X-CueMem-Session"] = turn.run.session_id
+    if turn.abstained:
+        out["X-CueMem-Abstained"] = "true"
     # 响应头只能是 latin-1：理由里偶尔有别的字符
     return {k: v.encode("ascii", "replace").decode() for k, v in out.items()}
 

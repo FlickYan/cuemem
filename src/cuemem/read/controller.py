@@ -28,6 +28,7 @@ from cuemem.core.trace import record_event
 from cuemem.core.types import Router as Router  # 原来定义在这里，各处照旧从这里导入
 from cuemem.errors import ContentFilteredError, StructuredOutputError
 from cuemem.llm.client import LLMClient, Message
+from cuemem.read.bandit import OnlineGateCalibrator
 from cuemem.read.query import COMPARE_WORDS, DURATION_WORDS, ORDER_WORDS, analyze, cue_text
 
 Level = Literal["L0", "L1", "L2"]
@@ -202,10 +203,21 @@ class ControllerModel:
     def memory_types(self) -> list[str]:
         return self.types[:-1] if self.gate_coef is not None else self.types
 
+    def standardize(self, features: dict[str, float]) -> np.ndarray:
+        """把探针特征按训练期均值与标准差标准化并截断在 ±clip 以内。"""
+        x = np.array([features.get(n, 0.0) for n in self.features])
+        return np.clip((x - self.mean) / self.scale, -self.clip, self.clip)
+
+    def gate_logit(self, features: dict[str, float]) -> tuple[np.ndarray, float]:
+        """返回（标准化特征向量 z，离线门控对数几率）。无门控时返回 -inf 近似。"""
+        z = self.standardize(features)
+        if self.gate_coef is None:
+            return z, -1e9
+        return z, float(z @ self.gate_coef + self.gate_intercept)
+
     def parts(self, features: dict[str, float]) -> tuple[dict[str, float], float]:
         """（记忆题条件下各推理类型的概率，与记忆无关的概率）。没有门控时后者为 0。"""
-        x = np.array([features.get(n, 0.0) for n in self.features])
-        z = np.clip((x - self.mean) / self.scale, -self.clip, self.clip)  # 分布外的输入不外推
+        z = self.standardize(features)  # 分布外的输入不外推
         logits = z @ self.coef.T + self.intercept
         logits -= logits.max()
         p = np.exp(logits)
@@ -270,16 +282,33 @@ TYPE_LABELS = {
 class LearnedController:
     """B6：两段式检索控制器（N7）。features 来自记忆探针；lam 越大越省钱。"""
 
-    def __init__(self, model: ControllerModel, lam: float | None = None) -> None:
+    def __init__(
+        self,
+        model: ControllerModel,
+        lam: float | None = None,
+        *,
+        calibrator: OnlineGateCalibrator | None = None,
+    ) -> None:
         self.model = model
         self.lam = model.lam if lam is None else lam
+        self.calibrator = calibrator
 
     @classmethod
-    def load(cls, path: Path | None = None, lam: float | None = None) -> LearnedController:
-        return cls(ControllerModel.load(path or DEFAULT_MODEL), lam)
+    def load(
+        cls,
+        path: Path | None = None,
+        lam: float | None = None,
+        *,
+        calibrator: OnlineGateCalibrator | None = None,
+    ) -> LearnedController:
+        return cls(ControllerModel.load(path or DEFAULT_MODEL), lam, calibrator=calibrator)
 
     def gate(self, features: dict[str, float]) -> float:
         """门控估计的"与记忆无关"的概率（混合方案据此决定要不要问 LLM）。"""
+        if self.calibrator is not None and self.model.gate_coef is not None:
+            z, base_logit = self.model.gate_logit(features)
+            p_none, _ = self.calibrator.calibrate_logit(z, base_logit)
+            return p_none
         return self.model.parts(features)[1]
 
     def decide(
@@ -290,7 +319,21 @@ class LearnedController:
         lam: float | None = None,
         p_none: float | None = None,
     ) -> RouteDecision:
-        lam = self.lam if lam is None else lam
+        base_lam = self.lam if lam is None else lam
+        effective_lam = (
+            self.calibrator.suggested_lambda(base_lam)
+            if self.calibrator is not None and lam is None
+            else base_lam
+        )
+        cal_meta: dict[str, float] = {}
+        if p_none is None and self.calibrator is not None and self.model.gate_coef is not None:
+            z, base_logit = self.model.gate_logit(features)
+            base_p_none = self.model.parts(features)[1]
+            p_none, sigma = self.calibrator.calibrate_logit(z, base_logit)
+            cal_meta = {
+                "p_none_base": round(base_p_none, 4),
+                "bandit_sigma": round(sigma, 4),
+            }
         types = self.model.type_proba(features, p_none=p_none)
         proba = self.model.action_proba(types, has_images=has_images)
         if has_images and not self.model.about_images(features):
@@ -298,7 +341,9 @@ class LearnedController:
             # 照搬到真实对话，有图的空间里问预算、问尺码也会附上原图，模型会被图带偏
             proba = {a: p for a, p in proba.items() if not a.endswith("+see")}
         # 舍到 9 位小数再比较：与离线训练（evals/routing.py 的 decide）的平局规则逐位一致
-        utility = {a: round(p - lam * self.model.action_cost(a), 9) for a, p in proba.items()}
+        utility = {
+            a: round(p - effective_lam * self.model.action_cost(a), 9) for a, p in proba.items()
+        }
         action = max(utility, key=lambda a: (utility[a], -self.model.action_cost(a)))
         top = sorted(types.items(), key=lambda kv: -kv[1])[:2]
         reasons = [f"{TYPE_LABELS.get(t, t)} {p:.0%}" for t, p in top if p >= 0.1]
@@ -317,6 +362,7 @@ class LearnedController:
         scores = {f"p:{a}": round(p, 4) for a, p in proba.items()}
         scores.update({f"u:{a}": round(u, 4) for a, u in utility.items()})
         scores["p_none"] = round(types.get("none", 0.0), 4)
+        scores.update(cal_meta)
         level: Level = (
             "L0" if action.startswith("L0") else "L1" if action.startswith("L1") else "L2"
         )

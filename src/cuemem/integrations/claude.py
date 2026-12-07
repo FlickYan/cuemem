@@ -96,6 +96,7 @@ from anthropic.types.beta import (  # type: ignore[import-not-found, unused-igno
 )
 from anyio import to_thread
 
+from cuemem.agent.context import mark_cache_breakpoint
 from cuemem.core.models import Fact, Turn
 from cuemem.core.timeutil import day
 from cuemem.core.trace import error_fields
@@ -760,6 +761,7 @@ class Evidence:
     reasons: list[str]
     recalled: int  # 注入的记忆条数（画像、事实、对话片段）
     block: str  # 注入的证据块；空：什么都没加
+    abstained: bool = False  # 低相似度弃权门控生效时 True
 
 
 def with_recall(
@@ -769,12 +771,19 @@ def with_recall(
     user_id: str | None = None,
     agent_id: str | None = None,
     mode: RecallMode = "auto",
+    silent_l0: bool = False,
+    min_confidence: float | None = None,
+    minimal_framing: bool = False,
+    cache_control: bool = False,
 ) -> tuple[list[BetaMessageParam], Evidence]:
     """对最新一句用户消息先跑检索控制器，把证据块放在它的开头（返回新的列表，原列表不动）。
 
-    与记忆代理同一个格式：L0 只给画像（没有画像就什么都不加），L1 / L2 再加带有效期的事实与
-    对话片段。末尾的 mid-conversation system 消息跳过，证据放进它前面那句用户消息；最新的是
-    工具结果（工具循环的中途）或助手的话时不检索。
+    与记忆代理同一个格式：L0 只给画像（没有画像就什么都不加；`silent_l0=True` 时静音直通），
+    L1 / L2 再加带有效期的事实与对话片段。末尾的 mid-conversation system 消息跳过，证据放进
+    它前面那句用户消息；最新的是工具结果（工具循环的中途）或助手的话时不检索。
+
+    `cache_control=True` 时在最新用户消息之前的最后一条历史消息末尾打上 Anthropic 显式缓存断点
+    `{"type": "ephemeral"}`（跳过 thinking 块），让真实 Claude Messages API 跨轮命中前缀缓存。
 
     返回的列表就是之后的历史：下一轮在它后面追加用户消息再调用（只往后加）。不要每轮从
     不带证据的消息重新拼——那样会改动已经发出去的消息，保留思考块的模型会拒绝
@@ -789,7 +798,15 @@ def with_recall(
         return cast("list[BetaMessageParam]", out), Evidence("none", [], 0, "")
     since = local.system.forget_epoch(space)
     try:
-        evidence = _recall(out[at], local, space, mode)
+        evidence = _recall(
+            out[at],
+            local,
+            space,
+            mode,
+            silent_l0=silent_l0,
+            min_confidence=min_confidence,
+            minimal_framing=minimal_framing,
+        )
     except Exception as exc:
         error = f"{type(exc).__name__}: {exc}"
         logger.debug("Recall failed", exc_info=True)
@@ -800,8 +817,11 @@ def with_recall(
             stacklevel=2,
         )
         return cast("list[BetaMessageParam]", out), Evidence("error", [error], 0, "")
+    if cache_control and at > 0:
+        out[at - 1] = mark_cache_breakpoint(out[at - 1])
     if evidence.block:
-        out = [*inject_evidence(out[: at + 1], evidence.block), *out[at + 1 :]]
+        tag = "user_memory_context" if minimal_framing else "memory"
+        out = [*inject_evidence(out[: at + 1], evidence.block, tag=tag), *out[at + 1 :]]
     return cast("list[BetaMessageParam]", out), evidence
 
 
@@ -812,10 +832,23 @@ async def awith_recall(
     user_id: str | None = None,
     agent_id: str | None = None,
     mode: RecallMode = "auto",
+    silent_l0: bool = False,
+    min_confidence: float | None = None,
+    minimal_framing: bool = False,
+    cache_control: bool = False,
 ) -> tuple[list[BetaMessageParam], Evidence]:
     """with_recall 的异步版本：检索（向量、路由与 L2 的模型调用）在工作线程里跑，不阻塞事件循环。"""
     call = functools.partial(
-        with_recall, messages, memory, user_id=user_id, agent_id=agent_id, mode=mode
+        with_recall,
+        messages,
+        memory,
+        user_id=user_id,
+        agent_id=agent_id,
+        mode=mode,
+        silent_l0=silent_l0,
+        min_confidence=min_confidence,
+        minimal_framing=minimal_framing,
+        cache_control=cache_control,
     )
     return await to_thread.run_sync(call)
 
@@ -830,7 +863,16 @@ def _newest_user(messages: Sequence[Mapping[str, Any]]) -> int | None:
     return None
 
 
-def _recall(message: Mapping[str, Any], memory: Memory, space: str, mode: RecallMode) -> Evidence:
+def _recall(
+    message: Mapping[str, Any],
+    memory: Memory,
+    space: str,
+    mode: RecallMode,
+    *,
+    silent_l0: bool = False,
+    min_confidence: float | None = None,
+    minimal_framing: bool = False,
+) -> Evidence:
     """用户消息 → 控制器选档、取回记忆、排成证据块（cuemem.evidence，与记忆代理相同）。"""
     none = Evidence("none", [], 0, "")
     content = message.get("content")
@@ -848,8 +890,18 @@ def _recall(message: Mapping[str, Any], memory: Memory, space: str, mode: Recall
     system = memory.system
     if not query.strip() or not system.db.has_sessions(space):
         return none
-    found = recall_evidence(system, space, query, mode=mode)
-    return Evidence(found.level, found.reasons, found.recalled, found.block)
+    found = recall_evidence(
+        system,
+        space,
+        query,
+        mode=mode,
+        silent_l0=silent_l0,
+        min_confidence=min_confidence,
+        minimal_framing=minimal_framing,
+    )
+    return Evidence(
+        found.level, found.reasons, found.recalled, found.block, abstained=found.abstained
+    )
 
 
 # ---------- 路径 ----------

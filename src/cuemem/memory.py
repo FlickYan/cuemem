@@ -56,6 +56,7 @@ from cuemem.llm.cache import ResponseCache
 from cuemem.llm.client import LLMClient
 from cuemem.llm.ledger import Ledger
 from cuemem.read.agent import ToolReader
+from cuemem.read.bandit import OnlineGateCalibrator
 from cuemem.read.controller import (
     DEFAULT_MODEL,
     HYBRID_BAND,
@@ -115,6 +116,8 @@ class Recall:
     candidates: L1Candidates | None = None
     # hide_expired 时算出的过期记忆（没打开时 None）：改走 L1 的第二次检索传回去，不再算一遍
     expired: frozenset[str] | None = None
+    # 探针提取的 54 维特征（mode="auto" + learned 路由时填充，供在线 Bandit 校准使用）
+    probe_features: dict[str, float] | None = None
 
 
 @dataclass
@@ -496,6 +499,10 @@ class MemorySystem:
         # 检索控制器（N7 / N11）：模型文件由 scripts/n7_controller.py（v1）、
         # scripts/n11_controller_v2.py（v2，默认）训练导出；没有时退回规则版
         self.learned = load_controller(settings)
+        self.calibrator: OnlineGateCalibrator | None = None
+        if settings.retrieval.online_calibration and self.learned is not None:
+            self.calibrator = OnlineGateCalibrator(len(self.learned.model.features))
+            self.learned.calibrator = self.calibrator
         self.router = LLMRouter(llm)
         self.reader = Reader(llm)
         self.agent = ToolReader(llm)
@@ -2380,10 +2387,11 @@ class MemorySystem:
         level: str = mode
         decision: RouteDecision | None = None
         used: Router | None = None
+        probe_features: dict[str, float] | None = None
         if mode != "l1":
             candidates = None
         if mode == "auto":
-            decision, candidates, used = self._route(
+            decision, candidates, used, probe_features = self._route(
                 space_id,
                 question,
                 when,
@@ -2401,7 +2409,9 @@ class MemorySystem:
                 l2 = replace(base_l2, l1=replace(base_l2.l1, attach_images=3))
         if level == "l0":
             view = MemoryView(rounds=[], facts=[], core=self.db.get_core_memory(space_id))
-            return Recall("l0", view, decision, used, candidates=candidates)
+            return Recall(
+                "l0", view, decision, used, candidates=candidates, probe_features=probe_features
+            )
         if level == "l1":
             cfg = l1 or L1Config(k=k or self.settings.retrieval.naive_k)
             if candidates is not None:  # 探针已经打过分：直接打包，不重复检索
@@ -2418,7 +2428,9 @@ class MemorySystem:
                 image_mode=image_mode(cfg),
                 attach=result.attach,
             )
-            return Recall("l1", view, decision, used, candidates=candidates)
+            return Recall(
+                "l1", view, decision, used, candidates=candidates, probe_features=probe_features
+            )
         l2_cfg = l2 or L2Config()
         deep = self.l2.search(
             space_id,
@@ -2429,6 +2441,7 @@ class MemorySystem:
             exclude=exclude,
             hidden=hidden,
             probe=candidates,
+            adaptive_followup=self.settings.retrieval.adaptive_l2_followup,
         )
         view = MemoryView(
             rounds=deep.rounds,
@@ -2446,6 +2459,7 @@ class MemorySystem:
             plan=deep.plan,
             details=deep.details(),
             candidates=candidates,
+            probe_features=probe_features,
         )
 
     def expired_ids(self, space_id: str, now: datetime) -> frozenset[str]:
@@ -2486,15 +2500,15 @@ class MemorySystem:
         cache_scope: str,
         exclude: Collection[str] = (),
         hidden: frozenset[str] = frozenset(),
-    ) -> tuple[RouteDecision, L1Candidates | None, Router]:
+    ) -> tuple[RouteDecision, L1Candidates | None, Router, dict[str, float] | None]:
         """检索控制器选档；学到的控制器先跑探针，选了 L1 时把探针的候选交回去直接打包。
 
-        返回（决定，探针的候选，实际用的控制器）：没有模型文件时学到的控制器退回规则版。
+        返回（决定，探针的候选，实际用的控制器，探针特征）：没有模型文件时学到的控制器退回规则版。
         """
         if router == "llm":
-            return self.router.decide(question, cache_scope=cache_scope), None, "llm"
+            return self.router.decide(question, cache_scope=cache_scope), None, "llm", None
         if router == "rule" or self.learned is None:
-            return self.controller.decide(question, when), None, "rule"
+            return self.controller.decide(question, when), None, "rule", None
         probe = self.probe.run(space_id, question, when, cfg, exclude=exclude, hidden=hidden)
         has_images = probe.features.get("m_media", 0.0) > 0
         p_none: float | None = None
@@ -2511,7 +2525,33 @@ class MemorySystem:
         scores = {**decision.scores, "probe_ms": round(probe.ms, 1)}
         if asked:
             scores["asked_llm"] = 1.0
-        return replace(decision, scores=scores), probe.candidates, router
+        return replace(decision, scores=scores), probe.candidates, router, probe.features
+
+    def record_implicit_feedback(
+        self,
+        recall: Recall,
+        *,
+        needed_memory: bool,
+        weight: float = 1.0,
+        fallback_triggered: bool = False,
+    ) -> float | None:
+        """把线上隐式反馈（如 L0 后模型主动调用 memory_search）喂给在线 Bandit 门控校准器。"""
+        if (
+            self.calibrator is None
+            or self.learned is None
+            or self.learned.model.gate_coef is None
+            or recall.probe_features is None
+        ):
+            return None
+        z, base_logit = self.learned.model.gate_logit(recall.probe_features)
+        return self.calibrator.update(
+            z,
+            base_logit,
+            needed_memory=needed_memory,
+            weight=weight,
+            from_l0=recall.level == "l0",
+            fallback_triggered=fallback_triggered,
+        )
 
     def search_by_image(
         self, space_id: str, image: Path, k: int = 5

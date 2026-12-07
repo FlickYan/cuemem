@@ -218,6 +218,10 @@ class RetrievalConfig(BaseModel):
     # 检索控制器的模型文件：相对路径相对 src/cuemem/read/。默认是 v3（N11 之后，D-058）；
     # 复现 N7 / N9 的数字时用 controller_model_v1.json，复现 N11 时用 controller_model_v2.json
     controller: str = "controller_model.json"
+    # L2 按需补检索：关闭时保留冻结的 2 轮充分性检查；开启时仅在计数/求和/列举聚合题上保留最多 1 轮
+    adaptive_l2_followup: bool = False
+    # 在线轻量上下文 Bandit 门控校准（基于 memory_search 隐式反馈实时纠偏 OOD 漂移）
+    online_calibration: bool = False
 
 
 UnknownModel = Literal["remap", "reject"]
@@ -229,6 +233,12 @@ class ProxyConfig(BaseModel):
     # 请求的 model 不是模型目录里的别名或模型 ID 时：remap 改用 agent 角色的模型（响应头
     # X-CueMem-Model 写明实际用的模型，日志里记一条警告）；reject 返回 400（model_not_found）
     unknown_model: UnknownModel = "remap"
+    # L0 静音直通：控制器判 L0（与记忆无关）时不注入画像，实现零字节原样转发
+    silent_l0: bool = False
+    # 低相似度弃权门控：L1/L2 最高探针相似度低于该阈值时不强行注入无关历史（None 表示不启用）
+    min_confidence: float | None = Field(default=None, ge=0.0, le=1.0)
+    # 极简中性记忆包裹标签（<user_memory_context>），减少纯推理/编码场景下防御性长提示干扰
+    minimal_framing: bool = False
 
 
 class ConsolidationConfig(BaseModel):

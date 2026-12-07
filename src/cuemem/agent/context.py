@@ -133,10 +133,13 @@ def turn_message(
     when: datetime,
     view: MemoryView | None,
     uploads: Sequence[tuple[str, str]],
+    *,
+    silent_empty: bool = False,
 ) -> tuple[Message, dict[str, str], list[FactHit], int, int]:
     """这一轮的用户消息：日期、召回的记忆（与评测里的 reader 同一种排版）、用户的话与图片。
 
     返回（消息，编号 → 记忆 ID，展示的事实，召回部分的 token 数，再感知的原图张数）。
+    `silent_empty=True` 时，未召回任何记忆不写入 "Recalled memories for this message: none."。
     """
     head = f"Current date: {when:%Y-%m-%d (%a) %H:%M}"
     refs: dict[str, str] = {}
@@ -150,13 +153,14 @@ def turn_message(
             "cite their ids when you use them):\n\n" + "\n\n".join(blocks)
         )
         pictures = attached_pictures(view)
-    else:
+    elif not silent_empty:
         recalled = "Recalled memories for this message: none."
     tail = f"User message:\n{text}"
+    prefix_text = f"{head}\n\n{recalled}" if recalled else head
     if not pictures and not uploads:
-        content: str | list[dict[str, Any]] = f"{head}\n\n{recalled}\n\n{tail}"
+        content: str | list[dict[str, Any]] = f"{prefix_text}\n\n{tail}"
     else:
-        parts: list[dict[str, Any]] = [{"type": "text", "text": f"{head}\n\n{recalled}"}]
+        parts: list[dict[str, Any]] = [{"type": "text", "text": prefix_text}]
         if pictures:
             parts.append(
                 {
@@ -174,7 +178,59 @@ def turn_message(
             parts.append({"type": "image_url", "image_url": {"url": image_data_url(path)}})
         content = parts
     message: Message = {"role": "user", "content": content}
-    return message, refs, facts, estimate_tokens(recalled), len(pictures)
+    return message, refs, facts, estimate_tokens(recalled) if recalled else 0, len(pictures)
+
+
+def mark_cache_breakpoint(message: Message) -> Message:
+    """在单条消息末尾块打上 Anthropic 显式前缀缓存断点（cache_control: ephemeral）。
+
+    跳过 thinking / redacted_thinking 块，避免破坏 Claude 思考签名校验；不修改原对象。
+    """
+    copy: Message = dict(message)
+    content = copy.get("content")
+    marker = {"type": "ephemeral"}
+    if isinstance(content, str):
+        if not content:
+            return copy
+        copy["content"] = [{"type": "text", "text": content, "cache_control": marker}]
+        return copy
+    if isinstance(content, list) and content:
+        blocks: list[Any] = list(content)
+        for idx in range(len(blocks) - 1, -1, -1):
+            blk = blocks[idx]
+            kind = blk.get("type") if isinstance(blk, dict) else getattr(blk, "type", None)
+            if kind in ("thinking", "redacted_thinking"):
+                continue
+            if isinstance(blk, dict):
+                blocks[idx] = {**blk, "cache_control": marker}
+                copy["content"] = blocks
+                return copy
+            if hasattr(blk, "model_dump"):
+                dumped = blk.model_dump(exclude_none=True)
+                if isinstance(dumped, dict):
+                    dumped["cache_control"] = marker
+                    blocks[idx] = dumped
+                    copy["content"] = blocks
+                    return copy
+    return copy
+
+
+def anthropic_cache_breakpoints(messages: Sequence[Message], prefix: int) -> list[Message]:
+    """为稳定前缀打上显式 Anthropic Prompt Cache 断点（系统提示末尾 + 稳定前缀最后一条）。
+
+    DeepSeek/Qwen 走隐式前缀缓存，而 Claude Messages API 必须在稳定前缀边界显式标记
+    `cache_control: {"type": "ephemeral"}` 才能在多轮会话里命中缓存。易变的当轮消息不打断点。
+    """
+    out = [dict(m) for m in messages]
+    if not out or prefix <= 0:
+        return out
+    targets = {0}
+    last_prefix = min(prefix, len(out)) - 1
+    if last_prefix > 0:
+        targets.add(last_prefix)
+    for idx in targets:
+        out[idx] = mark_cache_breakpoint(out[idx])
+    return out
 
 
 def build_context(
@@ -189,18 +245,24 @@ def build_context(
     budget: ContextBudget,
     tools: Sequence[dict[str, Any]] = (),
     layout: Layout = "stable",
+    silent_empty: bool = False,
+    anthropic_cache: bool = False,
 ) -> Context:
     """layout="naive" 只用于对照实验：把日期与召回的记忆放进系统提示（很多实现的写法），
     每轮的请求从第一条消息起就不同，供应商的前缀缓存只能命中角色说明那一小段。"""
     system, core_tokens, shown = system_prompt(
         persona, [(ref, statement) for ref, _, statement in profile], budget
     )
-    message, refs, facts, recalled_tokens, pictures = turn_message(text, when, view, uploads)
+    message, refs, facts, recalled_tokens, pictures = turn_message(
+        text, when, view, uploads, silent_empty=silent_empty
+    )
     if layout == "naive":
         message, system = _naive(message, system)
     messages: list[Message] = [{"role": "system", "content": system}, *history(window)]
     prefix = len(messages) if layout == "stable" else 0
     messages.append(message)
+    if anthropic_cache and prefix > 0:
+        messages = anthropic_cache_breakpoints(messages, prefix)
     profile_ids = {ref: fact_id for ref, fact_id, _ in profile}
     refs = {**{ref: profile_ids[ref] for ref in shown}, **refs}
     partitions = {
