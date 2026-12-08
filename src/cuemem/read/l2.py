@@ -165,6 +165,17 @@ class SufficiencyChecker:
         return self.llm.structured(self.role, messages, CheckOutput, cache_scope=cache_scope).value
 
 
+def effective_l2_iterations(cfg: L2Config, plan: QueryPlan, *, adaptive_followup: bool) -> int:
+    """按需决定 L2 充分性检查与补检索的上限。
+
+    report.md 消融表明默认 2 轮补检索在通用问答上零增益（+2/-3, p=1.0）却增加 ~30% 成本；
+    打开 `adaptive_followup` 时，仅在计数/求和/列举聚合题上保留最多 1 轮补检索，其余题跳过。
+    """
+    if not adaptive_followup:
+        return cfg.iterations
+    return min(cfg.iterations, 1) if plan.aggregate else 0
+
+
 class L2Retriever:
     def __init__(
         self,
@@ -198,6 +209,7 @@ class L2Retriever:
         exclude: Collection[str] = (),
         hidden: Collection[str] = (),
         probe: L1Candidates | None = None,
+        adaptive_followup: bool = False,
     ) -> L2Result:
         """exclude：不参与检索的轮与图片（已经在 Agent 上下文里的工作记忆，见 read/l1.py）。
         hidden：过期的记忆，在各路检索里就排除（见 read/l1.py）。
@@ -248,7 +260,11 @@ class L2Retriever:
 
         checks: list[CheckRecord] = []
         tried = list(plan.queries)
-        for iteration in range(1, cfg.iterations + 1):
+        max_iters = effective_l2_iterations(cfg, plan, adaptive_followup=adaptive_followup)
+        if adaptive_followup:
+            debug["followup_budget_iters"] = max_iters
+            debug["followup_skipped"] = max(0, cfg.iterations - max_iters)
+        for iteration in range(1, max_iters + 1):
             with span("check", iteration=iteration) as record:
                 outcome = self._check(question, question_time, rounds, facts, tried, cache_scope)
                 outcome.iteration = iteration

@@ -174,6 +174,8 @@ class Agent:
         lam: float | None = None,
         max_steps: int = 4,
         layout: Layout = "stable",
+        silent_empty: bool = False,
+        anthropic_cache: bool = False,
     ) -> None:
         self.layout: Layout = layout  # 上下文布局；"naive" 只用于对照实验（scripts/n8_context.py）
         self.system = system
@@ -184,6 +186,8 @@ class Agent:
         self.router: Router = router
         self.lam = lam
         self.max_steps = max_steps
+        self.silent_empty = silent_empty
+        self.anthropic_cache = anthropic_cache
 
     # ---------- 会话 ----------
 
@@ -353,6 +357,8 @@ class Agent:
                 budget=self.budget,
                 tools=schemas,
                 layout=self.layout,
+                silent_empty=self.silent_empty,
+                anthropic_cache=self.anthropic_cache,
             )
             memory = SearchSession(
                 question_time=when,
@@ -386,6 +392,22 @@ class Agent:
             timings["llm"] = _ms(llm_started)
             cited = citations(answer, memory.refs)
             plain = strip_citations(answer)
+            # 在线隐式反馈校准（retrieval.online_calibration=True）：
+            # L0 后模型主动调用 memory_search 兜底是零人工标注的强负样本，在线纠偏 OOD 门控漂移
+            if self.system.calibrator is not None and recall.probe_features is not None:
+                if recall.level == "l0" and memory.queries:
+                    self.system.record_implicit_feedback(
+                        recall, needed_memory=True, weight=2.0, fallback_triggered=True
+                    )
+                    record_event(
+                        "bandit_update", signal="l0_fallback", searches=len(memory.queries)
+                    )
+                elif recall.level == "l0":
+                    self.system.record_implicit_feedback(recall, needed_memory=False, weight=0.25)
+                elif cited or memory.queries:
+                    self.system.record_implicit_feedback(recall, needed_memory=True, weight=0.5)
+                else:
+                    self.system.record_implicit_feedback(recall, needed_memory=False, weight=0.15)
 
             write_started = time.perf_counter()
             user_idx = session.next_idx

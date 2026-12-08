@@ -192,6 +192,8 @@ Retrieval sizes and the controller.
 | `fact_k` | `10` | Fact-augmented retrieval: how many facts go into the context |
 | `fact_pool` | `50` | Fact-augmented retrieval: candidates fetched by one vector search (turns and facts together) |
 | `controller` | `controller_model.json` | The retrieval controller's model file (a relative path is relative to `src/cuemem/read/`) |
+| `adaptive_l2_followup` | `false` | Adaptive L2 follow-up: when `true`, runs at most 1 sufficiency check on aggregation queries and skips follow-ups on non-aggregation queries |
+| `online_calibration` | `false` | Enable online lightweight contextual-bandit gate calibration using implicit feedback such as `memory_search` fallbacks |
 
 ### `consolidation`
 
@@ -223,6 +225,9 @@ The memory proxy (`cuemem proxy` and `/v1` of `cuemem serve`).
 | Field | Default | Meaning |
 |---|---|---|
 | `unknown_model` | `remap` | A request whose `model` is not an alias or model id of `models`: `remap` uses the `agent` role's model (named in the `X-CueMem-Model` response header), `reject` answers 400 |
+| `silent_l0` | `false` | Silent L0 pass-through: when `true`, skips profile injection on L0 turns so non-memory requests pass through untouched |
+| `min_confidence` | `null` | Low-similarity abstention gate (0–1): skips memory injection when top-1 probe similarity is below this threshold; `null` disables it |
+| `minimal_framing` | `false` | Use compact neutral `<user_memory_context>` framing instead of the verbose anti-injection header |
 
 ## Writing a preset for your own gateway
 

@@ -192,6 +192,8 @@ API Key 不属于配置：它们放在环境变量或数据目录的 `.env` 里�
 | `fact_k` | `10` | 事实增强检索：放进上下文的事实条数 |
 | `fact_pool` | `50` | 事实增强检索：一次向量检索取回的候选数（轮与事实合计） |
 | `controller` | `controller_model.json` | 检索控制器的模型文件（相对路径相对 `src/cuemem/read/`） |
+| `adaptive_l2_followup` | `false` | L2 按需补检索：`true` 时仅在聚合计数/列举题保留最多 1 轮充分性检查，其余跳过以省 ~30% L2 成本 |
+| `online_calibration` | `false` | 开启在线轻量 Bandit 门控校准，利用 `memory_search` 等隐式反馈实时纠偏跨域门控漂移 |
 
 ### `consolidation`
 
@@ -223,6 +225,9 @@ API Key 不属于配置：它们放在环境变量或数据目录的 `.env` 里�
 | 字段 | 默认值 | 含义 |
 |---|---|---|
 | `unknown_model` | `remap` | 请求的 `model` 不是 `models` 里的别名或模型 ID 时：`remap` 改用 `agent` 角色的模型（响应头 `X-CueMem-Model` 写明），`reject` 返回 400 |
+| `silent_l0` | `false` | 控制器判为 L0（与记忆无关）时是否静音直通（不注入画像，零字节改写请求） |
+| `min_confidence` | `null` | 低相似度弃权门控（0–1）：探针最高相似度低于它时不注入记忆；`null` 关闭 |
+| `minimal_framing` | `false` | 使用极简中性记忆标签（`<user_memory_context>`）替代完整防御性提示词 |
 
 ## 为自己的网关写一个预设
 
