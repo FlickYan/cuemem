@@ -852,9 +852,7 @@ def _print_report(report: dict[str, Any]) -> None:
         r_str = f"{arm['reasoning_pass']}/{arm['reasoning_total']}"
         m_str = f"{arm['memory_pass']}/{arm['memory_total']}"
         pt = f"{arm['reasoning_passthrough_rate'] * 100:.0f}%"
-        print(
-            f"{key:<16} {r_str:>12} {m_str:>12} {arm['reasoning_injected_tokens']:>12} {pt:>10}"
-        )
+        print(f"{key:<16} {r_str:>12} {m_str:>12} {arm['reasoning_injected_tokens']:>12} {pt:>10}")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
