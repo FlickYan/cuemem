@@ -232,6 +232,8 @@ class RetrievalConfig(BaseModel):
     high_res_visual_side: int = Field(default=1536, ge=768, le=4096)
     # 在线 Bandit 校准状态持久化路径（JSON；留空则仅保存在内存，不落盘）
     bandit_state_path: str | None = None
+    # 读取侧对话片段去重（v0.13）：合并跨会话精确/近重复召回片段，节省上下文预算
+    deduplicate_excerpts: bool = False
 
 
 UnknownModel = Literal["remap", "reject"]

@@ -199,6 +199,7 @@ Retrieval sizes and the controller.
 | `adaptive_high_res` | `false` | Promote the Top-1 re-perception image to high resolution with `detail="high"` on visual detail, text, or counting queries |
 | `high_res_visual_side` | `1536` | Longest-edge pixel cap (`768`–`4096`) for the Top-1 re-perception image when `adaptive_high_res` is enabled |
 | `bandit_state_path` | `null` | Optional JSON file path for atomic persistence of online Bandit calibration state (`null` keeps state in memory only) |
+| `deduplicate_excerpts` | `false` | Deduplicate exact and near-duplicate conversation excerpts across sessions at read time to save context budget |
 
 ### `consolidation`
 
