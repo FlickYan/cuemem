@@ -57,6 +57,7 @@ from cuemem.llm.client import LLMClient
 from cuemem.llm.ledger import Ledger
 from cuemem.read.agent import ToolReader
 from cuemem.read.bandit import OnlineGateCalibrator
+from cuemem.read.consistency import deduplicate_hits
 from cuemem.read.controller import (
     DEFAULT_MODEL,
     HYBRID_BAND,
@@ -2491,12 +2492,28 @@ class MemorySystem:
         *,
         hidden: frozenset[str] = frozenset(),
     ) -> None:
-        """应用 v0.12 读取增强（全部默认关闭，不影响冻结评测结果）：
+        """应用读取侧可选增强（全部默认关闭，不影响冻结评测结果）：
 
-        1. `aggregation_rollup`：聚合计数/求和/列举题附带全空间去重结构化账本；
-        2. `adaptive_high_res`：视觉细节/读字/计数题将 Top-1 附图提至高分辨率。
+        1. `deduplicate_excerpts`（v0.13）：合并跨会话精确/近重复召回片段并清理孤立图片；
+        2. `aggregation_rollup`（v0.12）：聚合计数/求和/列举题附带全空间去重结构化账本；
+        3. `adaptive_high_res`（v0.12）：视觉细节/读字/计数题将 Top-1 附图提至高分辨率。
         """
         ret = self.settings.retrieval
+        if (
+            not ret.deduplicate_excerpts
+            and not ret.aggregation_rollup
+            and not ret.adaptive_high_res
+        ):
+            return
+        if ret.deduplicate_excerpts and len(view.rounds) > 1:
+            deduped, removed = deduplicate_hits(view.rounds)
+            if removed > 0:
+                view.rounds = deduped
+                kept_media = {m for hit in deduped for m in hit.unit.meta.get("media_ids", [])}
+                if view.media:
+                    view.media = {k: v for k, v in view.media.items() if k in kept_media}
+                if view.attach:
+                    view.attach = [m for m in view.attach if m in kept_media]
         if not ret.aggregation_rollup and not ret.adaptive_high_res:
             return
         q = analyze_query(question, when)

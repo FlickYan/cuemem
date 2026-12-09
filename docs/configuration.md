@@ -199,6 +199,7 @@ API Key 不属于配置：它们放在环境变量或数据目录的 `.env` 里�
 | `adaptive_high_res` | `false` | 两阶段高分原图再感知：视觉细节/文字/计数题将 Top-1 附图提至高分辨率并附 `detail="high"` |
 | `high_res_visual_side` | `1536` | 开启 `adaptive_high_res` 时 Top-1 原图的最长边像素上限（`768`–`4096`） |
 | `bandit_state_path` | `null` | 在线 Bandit 校准状态的 JSON 持久化路径（`null` 表示仅内存保存） |
+| `deduplicate_excerpts` | `false` | 读取侧合并跨会话精确/近重复召回对话片段，避免重复内容挤占上下文预算 |
 
 ### `consolidation`
 

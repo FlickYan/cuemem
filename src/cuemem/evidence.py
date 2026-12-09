@@ -192,6 +192,7 @@ def context_evidence(
         )
         raised = mode == "auto" and min_level == "l1" and recall.level == "l0"
         if raised:
+            initial_recall = recall
             record_event("raised", level="l1")  # 这条 trace 里有两次检索：探针与改走的 L1
             recall = system.retrieve(
                 space,
@@ -203,11 +204,17 @@ def context_evidence(
                 hide_expired=True,
                 expired=recall.expired,  # 第一次检索算过的，不再算一遍
             )
+            if recall.view.rounds or recall.view.facts:
+                system.record_implicit_feedback(
+                    initial_recall,
+                    needed_memory=True,
+                    fallback_triggered=True,
+                )
         truncated = False
         if max_chars is not None:
             view = recall.view
             if recall.level == "l0":  # 与 evidence_from 相同：L0 只给画像
-                view = replace(view, rounds=[], facts=[], attach=[])
+                view = replace(view, rounds=[], facts=[], attach=[], rollup=None)
             view, truncated = fit_view(view, now, max_chars - (WRAP_CHARS if wrap else 0))
             recall = replace(recall, view=view)
         evidence = evidence_from(recall, query, now)
@@ -260,6 +267,15 @@ def fit_view(view: MemoryView, now: datetime, budget: int) -> tuple[MemoryView, 
                 key=lambda i: (not view.facts[i].via_chain, view.facts[i].score, -i),
             )
             view = replace(view, facts=[fh for i, fh in enumerate(view.facts) if i != drop])
+        elif view.rollup is not None and view.rollup.entries:
+            entries = view.rollup.entries
+            drop = min(
+                range(len(entries)),
+                key=lambda i: (entries[i].in_range, entries[i].mention_count, -i),
+            )
+            remaining = tuple(e for i, e in enumerate(entries) if i != drop)
+            rollup = replace(view.rollup, entries=remaining, truncated=True) if remaining else None
+            view = replace(view, rollup=rollup)
         else:
             return view, True
         removed = True
@@ -304,7 +320,7 @@ def evidence_from(
             )
     view = recall.view
     if recall.level == "l0":  # 不需要回忆：只给画像（没有画像就什么都不加）
-        view = replace(view, rounds=[], facts=[], attach=[])
+        view = replace(view, rounds=[], facts=[], attach=[], rollup=None)
     blocks, refs, _ = memory_blocks(view, now, relative_time=True)
     if not view.rounds:  # 没取到对话片段时不留一个空的"(none)"块
         blocks = blocks[:-1]
@@ -469,6 +485,7 @@ def recall_listing(
         )
         raised = at_least_l1 and recall.level == "l0"
         if raised:
+            initial_recall = recall
             record_event("raised", level="l1")  # 这条 trace 里有两次检索：探针与改走的 L1
             recall = system.retrieve(
                 space,
@@ -479,9 +496,15 @@ def recall_listing(
                 hide_expired=True,
                 expired=recall.expired,  # 第一次检索算过的，不再算一遍
             )
+            if recall.view.rounds or recall.view.facts:
+                system.record_implicit_feedback(
+                    initial_recall,
+                    needed_memory=True,
+                    fallback_triggered=True,
+                )
     view = recall.view
     decision = recall.decision
-    return {
+    out: dict[str, Any] = {
         "level": recall.level.upper(),
         "see": bool(decision and decision.see),
         "reasons": (
@@ -516,6 +539,19 @@ def recall_listing(
             for m in view.media.values()
         ],
     }
+    if view.rollup is not None and view.rollup.entries:
+        out["rollup"] = [
+            {
+                "id": e.fact.id,
+                "statement": e.fact.statement,
+                "said_on": e.fact.recorded_at.isoformat(),
+                "status": fact_state(e.fact),
+                "mentions": e.mention_count,
+                "in_range": e.in_range,
+            }
+            for e in view.rollup.entries
+        ]
+    return out
 
 
 def _quoted(text: str) -> str:
@@ -546,11 +582,20 @@ def format_listing(found: dict[str, Any]) -> str:
             f"[{f['id']}] (said {f['said_on'][:10]}; {f['status']}) {_one_line(f['statement'])}"
             for f in found["facts"]
         ]
+    if found.get("rollup"):
+        lines += ["", "Aggregation ledger:"]
+        for r in found["rollup"]:
+            mentions = r.get("mentions", 1)
+            extra = f"; x{mentions}" if mentions > 1 else ""
+            lines.append(
+                f"[{r['id']}] (said {r['said_on'][:10]}; {r['status']}{extra}) "
+                f"{_one_line(r['statement'])}"
+            )
     if found["excerpts"]:
         lines += ["", "Conversation excerpts:"]
         for e in found["excerpts"]:
             lines.append(f"[{e['id']}] {e['ts'][:16].replace('T', ' ')}\n{_quoted(e['text'])}")
-    if not found["facts"] and not found["excerpts"]:
+    if not found["facts"] and not found["excerpts"] and not found.get("rollup"):
         lines += ["", "No memories were retrieved for this query."]
     lines += ["", LISTING_END]
     return "\n".join(lines)
