@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field
 from cuemem.core.models import Answer, FactHit, Hit, MediaItem, SessionIn
 from cuemem.core.trace import record_event, span
 from cuemem.llm.client import LLMClient, Message
+from cuemem.read.consistency import format_conflicts
 from cuemem.read.facts import ImageMode, MemoryView, Validity, format_facts
 from cuemem.read.plan import TEMPORAL_TYPES, QueryPlan, range_text
 from cuemem.read.query import TimeRange
@@ -208,6 +209,8 @@ def memory_blocks(
             view.rollup, question_time=when, highlight=highlight
         )
         blocks.append(rollup_text)
+    if show_facts and view.conflicts:
+        blocks.append(format_conflicts(view.conflicts))
     context, round_refs = format_memories(
         view.rounds,
         question_time=when,

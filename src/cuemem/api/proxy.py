@@ -278,6 +278,7 @@ class Kept:
     abstained: bool = False
     rollup_items: int = 0
     high_res: bool = False
+    conflict_count: int = 0
 
 
 @dataclass
@@ -343,6 +344,7 @@ class Turn:
     abstained: bool = False  # 低相似度弃权门控生效时 True
     rollup_items: int = 0  # v0.13：聚合账本条目数（>0 时在响应头 X-CueMem-Rollup-Items 暴露）
     high_res: bool = False  # v0.13：Top-1 视觉高分再感知生效时 True（响应头 X-CueMem-High-Res）
+    conflict_count: int = 0  # v0.14：未对账事实冲突数（>0 时在响应头 X-CueMem-Conflicts 暴露）
     epoch: int | None = None  # 想起之前这个空间删过几次发言（MemoryDB.turn_epoch，见 _write_back）
     released: bool = False  # 这次请求已经从 run.busy 里减掉（MemoryProxy._release）
     spec: ModelSpec | None = None  # 转发用的模型（目录里的一项）与它在账本里的别名（_meter）
@@ -995,6 +997,7 @@ class MemoryProxy:
             turn.abstained = kept.abstained
             turn.rollup_items = kept.rollup_items
             turn.high_res = kept.high_res
+            turn.conflict_count = kept.conflict_count
             self._note(
                 turn.trace, "proxy_recall", level=turn.level, recalled=turn.recalled, reused=True
             )
@@ -1038,6 +1041,7 @@ class MemoryProxy:
             else 0
         )
         turn.high_res = bool(active_view is not None and active_view.high_res_top1)
+        turn.conflict_count = len(active_view.conflicts) if active_view is not None else 0
         run.kept = Kept(
             digest,
             turn.block,
@@ -1049,6 +1053,7 @@ class MemoryProxy:
             abstained=turn.abstained,
             rollup_items=turn.rollup_items,
             high_res=turn.high_res,
+            conflict_count=turn.conflict_count,
         )
         self._note(turn.trace, "proxy_recall", level=turn.level, recalled=turn.recalled)
 
@@ -2186,6 +2191,8 @@ def _headers(turn: Turn, model: str) -> dict[str, str]:
         out["X-CueMem-Rollup-Items"] = str(turn.rollup_items)
     if turn.high_res:
         out["X-CueMem-High-Res"] = "1"
+    if turn.conflict_count > 0:
+        out["X-CueMem-Conflicts"] = str(turn.conflict_count)
     # 响应头只能是 latin-1：理由里偶尔有别的字符
     return {k: v.encode("ascii", "replace").decode() for k, v in out.items()}
 

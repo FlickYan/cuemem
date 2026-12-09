@@ -57,7 +57,7 @@ from cuemem.llm.client import LLMClient
 from cuemem.llm.ledger import Ledger
 from cuemem.read.agent import ToolReader
 from cuemem.read.bandit import OnlineGateCalibrator
-from cuemem.read.consistency import deduplicate_hits
+from cuemem.read.consistency import apply_recency_decay, deduplicate_hits, detect_fact_conflicts
 from cuemem.read.controller import (
     DEFAULT_MODEL,
     HYBRID_BAND,
@@ -2495,15 +2495,18 @@ class MemorySystem:
         """应用读取侧可选增强（全部默认关闭，不影响冻结评测结果）：
 
         1. `deduplicate_excerpts`（v0.13）：合并跨会话精确/近重复召回片段并清理孤立图片；
-        2. `aggregation_rollup`（v0.12）：聚合计数/求和/列举题附带全空间去重结构化账本；
-        3. `adaptive_high_res`（v0.12）：视觉细节/读字/计数题将 Top-1 附图提至高分辨率。
+        2. `annotate_conflicts`（v0.14）：检测未对账单值/正反极性当前事实冲突并标注；
+        3. `recency_half_life_days`（v0.14）：非历史/非指定时间区间查询的指数时间新近性温和重排；
+        4. `aggregation_rollup`（v0.12）：聚合计数/求和/列举题附带全空间去重结构化账本；
+        5. `adaptive_high_res`（v0.12）：视觉细节/读字/计数题将 Top-1 附图提至高分辨率。
         """
         ret = self.settings.retrieval
-        if (
-            not ret.deduplicate_excerpts
-            and not ret.aggregation_rollup
-            and not ret.adaptive_high_res
-        ):
+        needs_query = (
+            ret.aggregation_rollup
+            or ret.adaptive_high_res
+            or ret.recency_half_life_days is not None
+        )
+        if not ret.deduplicate_excerpts and not ret.annotate_conflicts and not needs_query:
             return
         if ret.deduplicate_excerpts and len(view.rounds) > 1:
             deduped, removed = deduplicate_hits(view.rounds)
@@ -2514,9 +2517,19 @@ class MemorySystem:
                     view.media = {k: v for k, v in view.media.items() if k in kept_media}
                 if view.attach:
                     view.attach = [m for m in view.attach if m in kept_media]
-        if not ret.aggregation_rollup and not ret.adaptive_high_res:
+        if ret.annotate_conflicts and view.facts:
+            view.conflicts = detect_fact_conflicts(view.facts)
+        if not needs_query:
             return
         q = analyze_query(question, when)
+        if (
+            ret.recency_half_life_days is not None
+            and len(view.rounds) > 1
+            and q.time_range is None
+            and not q.wants_first
+            and not q.wants_history
+        ):
+            view.rounds = apply_recency_decay(view.rounds, when, ret.recency_half_life_days)
         if ret.aggregation_rollup and q.aggregation:
             all_facts = self.db.get_facts(space_id)
             view.rollup = build_aggregation_rollup(
@@ -2547,14 +2560,17 @@ class MemorySystem:
         if rollup is not None:
             kept_entries = tuple(e for e in rollup.entries if e.fact.id not in gone)
             rollup = replace(rollup, entries=kept_entries) if kept_entries else None
+        kept_facts = [fh for fh in view.facts if fh.fact.id not in gone]
+        conflicts = detect_fact_conflicts(kept_facts) if view.conflicts else []
         view = replace(
             view,
             rounds=[h for h in view.rounds if h.unit.id not in gone],
-            facts=[fh for fh in view.facts if fh.fact.id not in gone],
+            facts=kept_facts,
             core=self.visible_core(space_id, view.core, now),
             media=media,
             attach=[mid for mid in view.attach if mid in media],
             rollup=rollup,
+            conflicts=conflicts,
         )
         return replace(recall, view=view)
 

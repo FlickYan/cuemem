@@ -214,7 +214,7 @@ def context_evidence(
         if max_chars is not None:
             view = recall.view
             if recall.level == "l0":  # 与 evidence_from 相同：L0 只给画像
-                view = replace(view, rounds=[], facts=[], attach=[], rollup=None)
+                view = replace(view, rounds=[], facts=[], attach=[], rollup=None, conflicts=[])
             view, truncated = fit_view(view, now, max_chars - (WRAP_CHARS if wrap else 0))
             recall = replace(recall, view=view)
         evidence = evidence_from(recall, query, now)
@@ -276,6 +276,8 @@ def fit_view(view: MemoryView, now: datetime, budget: int) -> tuple[MemoryView, 
             remaining = tuple(e for i, e in enumerate(entries) if i != drop)
             rollup = replace(view.rollup, entries=remaining, truncated=True) if remaining else None
             view = replace(view, rollup=rollup)
+        elif view.conflicts:
+            view = replace(view, conflicts=[])
         else:
             return view, True
         removed = True
@@ -320,7 +322,7 @@ def evidence_from(
             )
     view = recall.view
     if recall.level == "l0":  # 不需要回忆：只给画像（没有画像就什么都不加）
-        view = replace(view, rounds=[], facts=[], attach=[], rollup=None)
+        view = replace(view, rounds=[], facts=[], attach=[], rollup=None, conflicts=[])
     blocks, refs, _ = memory_blocks(view, now, relative_time=True)
     if not view.rounds:  # 没取到对话片段时不留一个空的"(none)"块
         blocks = blocks[:-1]
@@ -551,6 +553,17 @@ def recall_listing(
             }
             for e in view.rollup.entries
         ]
+    if view.conflicts:
+        out["conflicts"] = [
+            {
+                "kind": c.kind,
+                "subject": c.subject,
+                "predicate": c.predicate,
+                "objects": list(c.objects),
+                "fact_ids": list(c.fact_ids),
+            }
+            for c in view.conflicts
+        ]
     return out
 
 
@@ -591,6 +604,17 @@ def format_listing(found: dict[str, Any]) -> str:
                 f"[{r['id']}] (said {r['said_on'][:10]}; {r['status']}{extra}) "
                 f"{_one_line(r['statement'])}"
             )
+    if found.get("conflicts"):
+        lines += ["", "Unresolved fact conflicts:"]
+        for c in found["conflicts"]:
+            subj = _one_line(str(c["subject"]))
+            pred = _one_line(str(c["predicate"]))
+            objs = " | ".join(_one_line(str(o)) for o in c["objects"])
+            ids = ", ".join(_one_line(str(fid)) for fid in c["fact_ids"])
+            if c["kind"] == "single_value":
+                lines.append(f"- {subj} · {pred}: [{objs}] (ids: {ids})")
+            else:
+                lines.append(f'- {subj} · {pred}: asserted & negated "{objs}" (ids: {ids})')
     if found["excerpts"]:
         lines += ["", "Conversation excerpts:"]
         for e in found["excerpts"]:

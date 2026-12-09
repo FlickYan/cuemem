@@ -234,6 +234,10 @@ class RetrievalConfig(BaseModel):
     bandit_state_path: str | None = None
     # 读取侧对话片段去重（v0.13）：合并跨会话精确/近重复召回片段，节省上下文预算
     deduplicate_excerpts: bool = False
+    # 冲突感知注释（v0.14）：检测未对账的单值/正反极性当前事实冲突并向 Reader/MCP/Proxy 暴露
+    annotate_conflicts: bool = False
+    # 指数时间新近性半衰期（天，v0.14）：非历史/非指定区间查询时温和提升近期对话排名（None 关闭）
+    recency_half_life_days: float | None = Field(default=None, gt=0.0)
 
 
 UnknownModel = Literal["remap", "reject"]

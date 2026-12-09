@@ -15,6 +15,7 @@ import re
 from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from typing import TYPE_CHECKING, Any, Literal
 
 from cuemem.core.models import Fact, FactHit, Hit
@@ -199,3 +200,57 @@ def evidence_quality_report(view: MemoryView) -> dict[str, Any]:
         "attached_images": len(view.attach),
         "high_res_top1": bool(view.high_res_top1),
     }
+
+
+CONFLICTS_HEADER = (
+    "Unresolved fact conflicts detected among current facts "
+    "(prefer the most recently recorded fact and note the contradiction if relevant):"
+)
+
+
+def format_conflicts(conflicts: Sequence[FactConflict]) -> str:
+    """将未对账冲突事实排成紧凑提示块，注入 `memory_blocks` 供 Reader/Agent 裁决。"""
+    lines = [CONFLICTS_HEADER]
+    for conflict in conflicts:
+        ids = ", ".join(conflict.fact_ids)
+        if conflict.kind == "single_value":
+            vals = " | ".join(conflict.objects)
+            lines.append(
+                f"- {conflict.subject} · {conflict.predicate}: "
+                f"conflicting current values [{vals}] (ids: {ids})"
+            )
+        else:
+            obj = conflict.objects[0] if conflict.objects else ""
+            lines.append(
+                f"- {conflict.subject} · {conflict.predicate}: "
+                f'both asserted and negated for "{obj}" (ids: {ids})'
+            )
+    return "\n".join(lines)
+
+
+def apply_recency_decay(
+    hits: Sequence[Hit],
+    now: datetime,
+    half_life_days: float,
+) -> list[Hit]:
+    """按指数半衰期对召回对话片段施加温和的时间新近性重排（零 LLM 调用）。
+
+    衰减因子落在 `(0.5, 1.0]`：`score * (0.5 + 0.5 * 0.5**(age_days / half_life_days))`。
+    既保证语义相关性主导排名，又让同分或相近相关度的最新对话优先排在前列；调用方应在
+    非历史/非指定时间区间查询上启用。
+    """
+    if len(hits) <= 1 or half_life_days <= 0:
+        return list(hits)
+    ref = now.replace(tzinfo=None)
+    rescored: list[tuple[float, float, str, Hit]] = []
+    for hit in hits:
+        ts = hit.unit.ts.replace(tzinfo=None)
+        age_days = max(0.0, (ref - ts).total_seconds() / 86400.0)
+        factor = 0.5 + 0.5 * (0.5 ** (age_days / half_life_days))
+        boosted = hit.score * factor
+        rescored.append((boosted, ts.timestamp(), hit.unit.id, hit))
+    rescored.sort(key=lambda item: (-item[0], -item[1], item[2]))
+    return [
+        hit.model_copy(update={"score": boosted, "rank": rank})
+        for rank, (boosted, _, _, hit) in enumerate(rescored, start=1)
+    ]
