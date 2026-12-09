@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from collections import defaultdict
 from collections.abc import Sequence
@@ -45,9 +46,8 @@ def _norm(text: str) -> str:
     return _NON_ALNUM.sub(" ", text.lower()).strip()
 
 
-def _shingles(text: str) -> frozenset[str]:
-    """提取中英文统一词元集（英文词 + 中文 2-gram / 单字），用于近重复 Jaccard 判定。"""
-    norm = _norm(text)
+def _shingles_from_norm(norm: str) -> frozenset[str]:
+    """从已归一化文本提取中英文统一词元集（英文词 + 中文 2-gram / 单字）。"""
     if not norm:
         return frozenset()
     tokens: set[str] = set(_EN_WORD.findall(norm))
@@ -58,6 +58,11 @@ def _shingles(text: str) -> frozenset[str]:
             for i in range(len(run) - 1):
                 tokens.add(run[i : i + 2])
     return frozenset(tokens)
+
+
+def _shingles(text: str) -> frozenset[str]:
+    """提取中英文统一词元集（英文词 + 中文 2-gram / 单字），用于近重复 Jaccard 判定。"""
+    return _shingles_from_norm(_norm(text))
 
 
 def _jaccard(a: frozenset[str], b: frozenset[str]) -> float:
@@ -74,8 +79,10 @@ def deduplicate_hits(
 ) -> tuple[list[Hit], int]:
     """去除召回对话片段中的精确与近重复条目，返回 `(保留列表, 去重条数)`。
 
-    按 `(score 降序, ts 降序, 原顺序)` 优先保留最高质量/最新代表，再按原始顺序输出，
-    既防止重复对话挤占上下文，又保持调用方的时间/排序约定。
+    按 `(score 降序, ts 降序, 原顺序)` 优先保留最高质量/最新代表，再按原始顺序输出。
+    v0.15 采用严格等价的 Prefix-Filtering 倒排词元索引（数学无损）：若两集合 Jaccard >= T，
+    二者按字典序排列的前 `|S| - ceil(T * |S|) + 1` 个前缀词元必至少共享一个词元，
+    从而将 O(N²) 两两集合并集缩减为仅检验极少数候选。
     """
     if len(hits) <= 1:
         return list(hits), 0
@@ -84,28 +91,71 @@ def deduplicate_hits(
         range(len(hits)),
         key=lambda i: (-hits[i].score, -hits[i].unit.ts.timestamp(), i),
     )
+    use_prefix = jaccard_threshold > 0.0
+    # 预先提取一次归一化文本与词元集，并统计词频 df：Prefix-Filtering 按 (df 升序, tok)
+    # 排序（稀有词优先，Bayardo et al.），使前缀 postings 桶长度趋近 O(1) 且严格数学等价。
+    norms: list[str] = []
+    shingles_list: list[frozenset[str]] = []
+    df: dict[str, int] = defaultdict(int)
+    for hit in hits:
+        norm = _norm(hit.unit.text)
+        norms.append(norm)
+        sh = _shingles_from_norm(norm)
+        shingles_list.append(sh)
+        if use_prefix and len(sh) >= 3:
+            for tok in sh:
+                df[tok] += 1
+
     kept_indices: list[int] = []
     kept_norms: set[str] = set()
     kept_shingles: list[frozenset[str]] = []
+    prefix_postings: dict[str, list[int]] = defaultdict(list)
 
     for idx in order:
-        text = hits[idx].unit.text
-        norm = _norm(text)
+        norm = norms[idx]
         if norm and norm in kept_norms:
             continue
-        shingles = _shingles(text)
+        shingles = shingles_list[idx]
+        n_tok = len(shingles)
         duplicate = False
-        if len(shingles) >= 3:
-            for existing in kept_shingles:
-                if len(existing) >= 3 and _jaccard(shingles, existing) >= jaccard_threshold:
-                    duplicate = True
-                    break
+        prefix_tokens: list[str] = []
+        if n_tok >= 3:
+            if use_prefix:
+                ordered_toks = sorted(shingles, key=lambda tok: (df[tok], tok))
+                # 严格前缀长度：任何满足 J(A, B) >= T 的集合必至少与前 p_len 个最稀有词元相交
+                p_len = max(1, n_tok - math.ceil(jaccard_threshold * n_tok) + 1)
+                prefix_tokens = ordered_toks[:p_len]
+                candidates: set[int] = set()
+                for tok in prefix_tokens:
+                    posted = prefix_postings.get(tok)
+                    if posted:
+                        candidates.update(posted)
+                min_len = math.ceil(jaccard_threshold * n_tok)
+                max_len = math.floor(n_tok / jaccard_threshold)
+                for cid in candidates:
+                    existing = kept_shingles[cid]
+                    e_len = len(existing)
+                    if (
+                        min_len <= e_len <= max_len
+                        and _jaccard(shingles, existing) >= jaccard_threshold
+                    ):
+                        duplicate = True
+                        break
+            else:
+                for existing in kept_shingles:
+                    if len(existing) >= 3 and _jaccard(shingles, existing) >= jaccard_threshold:
+                        duplicate = True
+                        break
         if duplicate:
             continue
+        kept_pos = len(kept_shingles)
         kept_indices.append(idx)
         if norm:
             kept_norms.add(norm)
         kept_shingles.append(shingles)
+        if n_tok >= 3 and use_prefix:
+            for tok in prefix_tokens:
+                prefix_postings[tok].append(kept_pos)
 
     kept_indices.sort()
     kept = [hits[i] for i in kept_indices]

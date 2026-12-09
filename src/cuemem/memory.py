@@ -9,6 +9,7 @@ import json
 import logging
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
@@ -77,7 +78,7 @@ from cuemem.read.probe import Probe
 from cuemem.read.query import analyze as analyze_query
 from cuemem.read.reader import Reader
 from cuemem.read.rerank import Reranker
-from cuemem.read.rollup import build_aggregation_rollup
+from cuemem.read.rollup import RollupIndex
 from cuemem.store.files import (
     lock_database,
     opening,
@@ -497,6 +498,8 @@ class MemorySystem:
         self.fact_retriever = FactAugmentedRetriever(db, vectors, embedder)
         self.l1 = L1Retriever(db, vectors, embedder, image_embedder=image_embedder)
         self.l2 = L2Retriever(db, vectors, embedder, llm, self.l1, reranker=reranker)
+        # 聚合账本倒排索引按 space_id LRU 缓存（v0.15），以 db.derived_version O(1) 校验失效
+        self._rollup_cache: OrderedDict[str, tuple[tuple[int, ...], RollupIndex]] = OrderedDict()
         self.probe = Probe(db, self.l1)
         self.controller = RuleController()
         # 检索控制器（N7 / N11）：模型文件由 scripts/n7_controller.py（v1）、
@@ -2531,13 +2534,26 @@ class MemorySystem:
         ):
             view.rounds = apply_recency_decay(view.rounds, when, ret.recency_half_life_days)
         if ret.aggregation_rollup and q.aggregation:
-            all_facts = self.db.get_facts(space_id)
-            view.rollup = build_aggregation_rollup(
-                all_facts, q, seed_facts=view.facts, hidden=hidden
+            view.rollup = self._rollup_index(space_id).query(
+                q, seed_facts=view.facts, hidden=hidden
             )
         if ret.adaptive_high_res and q.visual_detail and view.attach:
             view.high_res_top1 = True
             view.high_res_max_side = ret.high_res_visual_side
+
+    def _rollup_index(self, space_id: str) -> RollupIndex:
+        """获取空间的结构化聚合倒排索引，按 `derived_version` O(1) 复用，上限 64 个空间。"""
+        version = self.db.derived_version(space_id)
+        cached = self._rollup_cache.get(space_id)
+        if cached is not None and cached[0] == version:
+            self._rollup_cache.move_to_end(space_id)
+            return cached[1]
+        index = RollupIndex(self.db.get_facts(space_id))
+        self._rollup_cache[space_id] = (version, index)
+        self._rollup_cache.move_to_end(space_id)
+        while len(self._rollup_cache) > 64:
+            self._rollup_cache.popitem(last=False)
+        return index
 
     def expired_ids(self, space_id: str, now: datetime) -> frozenset[str]:
         """已经过期的检索单元、事实与图片的 ID（见 expiry.expired_ids）。"""

@@ -28,7 +28,6 @@ hidden（第七轮体检 P5）：过期的记忆（MemorySystem.retrieve 的 hid
 
 from __future__ import annotations
 
-import hashlib
 import time
 from collections import OrderedDict, defaultdict
 from collections.abc import Collection, Sequence
@@ -143,9 +142,10 @@ class L1Retriever:
         self.vectors = vectors
         self.embedder = embedder
         self.image_embedder = image_embedder  # 以文搜图用；为空时没有这一路
-        # BM25 索引按 (space, kind) LRU 缓存；按单元 ID+文本内容指纹校验，
-        # 修复删除后新增同条数或原地更新导致的缓存陈旧问题，并限制最多缓存 _BM25_CACHE_MAX 项
-        self._bm25: OrderedDict[tuple[str, str], tuple[bytes, BM25, list[MemoryUnit]]] = (
+        # BM25 倒排索引按 (space, kind) LRU 缓存（v0.15）：通过 db.units_version(space_id)
+        # 在 O(1) 内校验版本（跳过全表读取、JSON 解析、Pydantic 构造与内容哈希），冷建时仅读
+        # (id, text) 两列并限制最多缓存 _BM25_CACHE_MAX 项
+        self._bm25: OrderedDict[tuple[str, str], tuple[tuple[int, ...], BM25, list[str]]] = (
             OrderedDict()
         )
 
@@ -499,23 +499,24 @@ class L1Retriever:
     ) -> list[tuple[str, float]]:
         """hidden：多取 len(hidden) 条、去掉它们再取前 k 条（结果已经按分数排好，与排除之后的
         前 k 条相同）。"""
-        units = self.db.list_units(space_id, kinds=[kind])
-        fingerprint = _bm25_fingerprint(units)
+        version = self.db.units_version(space_id)
         cache_key = (space_id, kind)
         cached = self._bm25.get(cache_key)
-        if cached is not None and cached[0] == fingerprint:
+        if cached is not None and cached[0] == version:
             self._bm25.move_to_end(cache_key)
         else:
-            cached = (fingerprint, BM25([u.text for u in units]), units)
+            pairs = self.db.unit_id_texts(space_id, kind)
+            unit_ids = [uid for uid, _ in pairs]
+            cached = (version, BM25([text for _, text in pairs]), unit_ids)
             self._bm25[cache_key] = cached
             self._bm25.move_to_end(cache_key)
             while len(self._bm25) > _BM25_CACHE_MAX:
                 self._bm25.popitem(last=False)
-        _, index, indexed = cached
+        _, index, unit_ids = cached
         if not hidden:
-            return [(indexed[i].id, score) for i, score in index.search(query, k)]
+            return [(unit_ids[i], score) for i, score in index.search(query, k)]
         found = index.search(query, k + len(hidden))
-        return [(indexed[i].id, score) for i, score in found if indexed[i].id not in hidden][:k]
+        return [(unit_ids[i], score) for i, score in found if unit_ids[i] not in hidden][:k]
 
 
 def collect_media(
@@ -598,17 +599,6 @@ def _fact_moment(fact: Fact) -> datetime | None:
         except ValueError:
             return None
     return None
-
-
-def _bm25_fingerprint(units: Sequence[MemoryUnit]) -> bytes:
-    """对单元 ID 与文本内容计算轻量 128 位内容指纹，确保遗忘+重写同数量或内容变更必定失效。"""
-    digest = hashlib.blake2b(digest_size=16)
-    for unit in units:
-        digest.update(unit.id.encode("utf-8"))
-        digest.update(b"\x00")
-        digest.update(unit.text.encode("utf-8"))
-        digest.update(b"\x01")
-    return digest.digest()
 
 
 def estimate_tokens(text: str) -> int:

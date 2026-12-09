@@ -269,8 +269,9 @@ class MemoryDB:
         self._conn = sqlite3.connect(str(path) if path else ":memory:", check_same_thread=False)
         self._lock = threading.RLock()
         self._depth = 0  # 嵌套的 transaction() 层数（只在持有 _lock 时读写）
-        # 本连接的写入计数（只在持有 _lock 时读写），见 derived_version 与 turns_version
+        # 本连接的写入计数（只在持有 _lock 时读写），见 derived/units/turns_version
         self._derived: dict[str, int] = {}  # 空间 → 事实、实体与实体检索单元改过几次
+        self._units: dict[str, int] = {}  # 空间 → 任意记忆单元表（units）改过几次
         self._turn_epochs: dict[str, int] = {}  # 空间 → 删过几次发言（遗忘、删除空间）
         self._turn_writes: dict[tuple[str, str], int] = {}  # （空间，会话）→ 写过几次发言
         self._turn_generation = 0  # _turn_writes 清空过几次（见 _count_turn_writes）
@@ -349,13 +350,21 @@ class MemoryDB:
 
     def derived_version(self, space_id: str) -> tuple[int, ...]:
         """这个空间的事实、实体与实体检索单元的版本：两次读到的相同，期间就没有改过（巩固据此
-        跨运行复用载入的状态，见 Consolidator._load_states）。
+        跨运行复用载入的状态，见 Consolidator._load_states；v0.15 起 RollupIndex 也复用它）。
 
         本连接的写入由改动它们的方法计数（apply_consolidation、clear_derived、delete_space，
         以及写到或删掉实体检索单元的 add_units、delete_units；以后加的写入方法也要计数）；
         事务回滚过、别的连接（别的进程）提交过写入，也都算改过。"""
         with self._lock:
             return (self._derived.get(space_id, 0), self._rollbacks, self._data_version())
+
+    def units_version(self, space_id: str) -> tuple[int, ...]:
+        """这个空间任意记忆单元（units 表）的版本：两次读到的相同，期间就没有增删改过。
+
+        L1Retriever 的 BM25 倒排缓存据此在 O(1) 内校验命中，避免每次查询扫整张 units 表并
+        构造全部 Pydantic MemoryUnit 对象；事务回滚与跨进程写入同样会使版本变化。"""
+        with self._lock:
+            return (self._units.get(space_id, 0), self._rollbacks, self._data_version())
 
     def turns_version(self, space_id: str, session_id: str) -> tuple[int, ...]:
         """这个会话的发言的版本：两次读到的相同，期间这个会话的发言就没有变过（巩固据此不用
@@ -397,6 +406,10 @@ class MemoryDB:
     def _bump(self, space_ids: Iterable[str]) -> None:
         for space_id in set(space_ids):
             self._derived[space_id] = self._derived.get(space_id, 0) + 1
+
+    def _bump_units(self, space_ids: Iterable[str]) -> None:
+        for space_id in set(space_ids):
+            self._units[space_id] = self._units.get(space_id, 0) + 1
 
     # ---------- 元信息 ----------
 
@@ -924,6 +937,7 @@ class MemoryDB:
     def add_units(self, units: Sequence[MemoryUnit]) -> int:
         with self.transaction() as conn:
             self._bump(u.space_id for u in units if u.kind == "entity")
+            self._bump_units(u.space_id for u in units)
             return _insert_units(conn, units, replace=False)
 
     def missing_unit_ids(self, space_id: str, ids: Sequence[str]) -> list[str]:
@@ -978,6 +992,16 @@ class MemoryDB:
         with self._lock:
             fetched = self._conn.execute(sql, args).fetchall()
         return [_row_to_unit(r) for r in fetched]
+
+    def unit_id_texts(self, space_id: str, kind: str) -> list[tuple[str, str]]:
+        """返回指定空间与类型的 `(id, text)`（按 `ts, id` 排序），跳过 JSON 反序列化与 Pydantic
+        模型构造，供 BM25 倒排索引快速冷建使用。"""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, text FROM units WHERE space_id = ? AND kind = ? ORDER BY ts, id",
+                (space_id, kind),
+            ).fetchall()
+        return [(str(r[0]), str(r[1])) for r in rows]
 
     def unit_texts(self, space_id: str, *, kinds_not: Sequence[str] = ()) -> list[str]:
         """这个空间的记忆单元的文本（不要 kinds_not 里的几种），只读 text 一列：遗忘时记下派生
@@ -1038,6 +1062,7 @@ class MemoryDB:
             return 0
         deleted = 0
         with self.transaction() as conn:
+            self._bump_units([space_id])
             for start in range(0, len(ids), 500):
                 chunk = list(ids[start : start + 500])
                 marks = ", ".join("?" * len(chunk))
@@ -1208,6 +1233,8 @@ class MemoryDB:
                 ],
             )
             _insert_units(conn, units, replace=True)
+            if units:
+                self._bump_units(u.space_id for u in units)
             if job_id is not None:
                 conn.execute(
                     "UPDATE jobs SET status = 'done', error = NULL, stats = ?, updated_at = ?"
@@ -1420,6 +1447,7 @@ class MemoryDB:
         检索单元），返回被删除的检索单元 ID，供调用方同步删除向量。"""
         with self.transaction() as conn:
             self._bump([space_id])
+            self._bump_units([space_id])
             ids = [
                 r[0]
                 for r in conn.execute(
@@ -1447,6 +1475,7 @@ class MemoryDB:
         removed: list[str] = []
         with self.transaction() as conn:
             self._bump([space_id])
+            self._bump_units([space_id])
             for start in range(0, len(ids), 500):
                 chunk = ids[start : start + 500]
                 marks = ", ".join("?" * len(chunk))
@@ -1715,6 +1744,7 @@ class MemoryDB:
         由 MemorySystem.delete_space 清理（本进程里还在进行中的要留着）。"""
         with self.transaction() as conn:
             self._bump([space_id])
+            self._bump_units([space_id])
             self._turn_epochs[space_id] = self._turn_epochs.get(space_id, 0) + 1
             raw = ("units", "turns", "sessions", "media", "provenance", "turn_meta", "add_keys")
             for table in (*raw, *DERIVED_TABLES):
