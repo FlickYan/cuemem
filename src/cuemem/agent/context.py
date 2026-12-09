@@ -146,7 +146,9 @@ def turn_message(
     facts: list[FactHit] = []
     recalled = ""
     pictures: list[tuple[str, str]] = []
-    if view is not None and (view.rounds or view.facts):
+    if view is not None and (
+        view.rounds or view.facts or (view.rollup is not None and view.rollup.entries)
+    ):
         blocks, refs, facts = memory_blocks(view, when, profile=False, relative_time=True)
         recalled = (
             "Recalled memories for this message (from earlier conversations; "
@@ -169,9 +171,13 @@ def turn_message(
                     'marked "see picture k" above.',
                 }
             )
-            for label, url in pictures:
+            high_res_first = view is not None and view.high_res_top1
+            for idx, (label, url) in enumerate(pictures):
                 parts.append({"type": "text", "text": f"\n{label}:"})
-                parts.append({"type": "image_url", "image_url": {"url": url}})
+                img_obj: dict[str, str] = {"url": url}
+                if idx == 0 and high_res_first:
+                    img_obj["detail"] = "high"
+                parts.append({"type": "image_url", "image_url": img_obj})
         parts.append({"type": "text", "text": f"\n\n{tail}"})
         for label, path in uploads:
             parts.append({"type": "text", "text": f"\n[Picture {label}]"})

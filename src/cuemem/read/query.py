@@ -147,6 +147,16 @@ COMPARE_WORDS = re.compile(
     r"|更多|最多|最少|比较",
     re.I,
 )
+# 视觉细节线索（v0.12）：需要识别小字、价格标签、时钟、颜色、图案或对图中物体计数时，
+# 触发两阶段高分辨率原图再感知（Top-1 提至 1536px + detail="high"）
+VISUAL_DETAIL_WORDS = re.compile(
+    r"\b(price|cost|tag|label|sign|receipt|menu|clock|watch|number|text|word|words|written|says?"
+    r"|plate|logo|brand|color|colour|wearing|holding|count|spires?|windows?|buttons?|shelf"
+    r"|background|corner|detail|zoom|read|printed|digits?|schedule|timetable)\b"
+    r"|图里|图中|照片里|照片中|上面写着|写着什么|价格|标价|价签|标签|招牌|小字|数字|时钟|手表|收据|菜单"
+    r"|颜色|品牌|几个|几只|多少个|细节",
+    re.I,
+)
 
 
 @dataclass(frozen=True)
@@ -173,6 +183,7 @@ class QueryInfo:
     wants_history: bool
     aggregation: bool
     temporal: bool
+    visual_detail: bool = False
 
 
 def cue_text(text: str) -> str:
@@ -197,6 +208,7 @@ def analyze(question: str, question_time: datetime) -> QueryInfo:
         wants_history=bool(HISTORY_WORDS.search(cue)),
         aggregation=bool(AGGREGATION_WORDS.search(cue)),
         temporal=bool(TEMPORAL_WORDS.search(cue)),
+        visual_detail=bool(VISUAL_DETAIL_WORDS.search(cue)),
     )
 
 

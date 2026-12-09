@@ -222,6 +222,16 @@ class RetrievalConfig(BaseModel):
     adaptive_l2_followup: bool = False
     # 在线轻量上下文 Bandit 门控校准（基于 memory_search 隐式反馈实时纠偏 OOD 漂移）
     online_calibration: bool = False
+    # 聚合题结构化实体-类别账本视图（v0.12）：计数/求和/列举时从全空间去重汇总，防 Top-K 漏数
+    aggregation_rollup: bool = False
+    # L1 轻量笔记式阅读（v0.12）：在 L1 档位开启 Chain-of-Note 而不触发 L2 规划与多子查询
+    l1_notes: bool = False
+    # 两阶段高分原图再感知（v0.12）：视觉细节/文字/计数题将 Top-1 附图提至高分辨率并附 detail="high"
+    adaptive_high_res: bool = False
+    # 开启 adaptive_high_res 时 Top-1 原图的最长边像素上限（其余附图维持 768px 控成本）
+    high_res_visual_side: int = Field(default=1536, ge=768, le=4096)
+    # 在线 Bandit 校准状态持久化路径（JSON；留空则仅保存在内存，不落盘）
+    bandit_state_path: str | None = None
 
 
 UnknownModel = Literal["remap", "reject"]

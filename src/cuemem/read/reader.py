@@ -16,6 +16,7 @@ from cuemem.llm.client import LLMClient, Message
 from cuemem.read.facts import ImageMode, MemoryView, Validity, format_facts
 from cuemem.read.plan import TEMPORAL_TYPES, QueryPlan, range_text
 from cuemem.read.query import TimeRange
+from cuemem.read.rollup import format_rollup
 from cuemem.store.media import image_data_url
 from cuemem.write.caption import fill_images, image_note
 
@@ -195,12 +196,18 @@ def memory_blocks(
         blocks.append(f"About {who} (core memory, current facts):\n{view.core.text}")
     facts = [fh for fh in view.facts if fh.fact.is_current or validity != "current"]
     fact_refs: dict[str, str] = {}
+    rollup_refs: dict[str, str] = {}
     when = question_time if relative_time else None
     if show_facts and facts:
         text, fact_refs = format_facts(
             facts, validity=validity, question_time=when, highlight=highlight
         )
         blocks.append(text)
+    if show_facts and view.rollup is not None and view.rollup.entries:
+        rollup_text, rollup_refs = format_rollup(
+            view.rollup, question_time=when, highlight=highlight
+        )
+        blocks.append(rollup_text)
     context, round_refs = format_memories(
         view.rounds,
         question_time=when,
@@ -210,16 +217,24 @@ def memory_blocks(
         attach=view.attach,
     )
     blocks.append(f"Retrieved conversation excerpts:\n{context or '(none)'}")
-    return blocks, {**round_refs, **fact_refs}, facts if show_facts else []
+    return blocks, {**round_refs, **fact_refs, **rollup_refs}, facts if show_facts else []
 
 
 def attached_pictures(view: MemoryView) -> list[tuple[str, str]]:
-    """要附上的原图（再感知）：（说明，data URL）。"""
+    """要附上的原图（再感知）：（说明，data URL）。
+
+    开启 `view.high_res_top1` 时，仅把第 1 张最相关原图提升至 `view.high_res_max_side`
+    以减少 VLM 细节看错，其余附图维持默认 768px 控制视觉 token 成本。
+    """
     out = []
     for k, media_id in enumerate(view.attach, start=1):
         item = view.media.get(media_id)
         if item is not None:
-            out.append((f"Picture {k} (shared on {item.ts:%Y-%m-%d})", image_data_url(item.path)))
+            if k == 1 and view.high_res_top1:
+                url = image_data_url(item.path, max_side=view.high_res_max_side)
+            else:
+                url = image_data_url(item.path)
+            out.append((f"Picture {k} (shared on {item.ts:%Y-%m-%d})", url))
     return out
 
 
@@ -288,6 +303,7 @@ class Reader:
             question_time,
             cache_scope=cache_scope,
             pictures=attached_pictures(view),
+            high_res_first=view.high_res_top1,
             memories=len(view.rounds),
             facts=len(facts),
         )
@@ -318,6 +334,7 @@ class Reader:
             cache_scope=cache_scope,
             schema=NotedReaderOutput,
             pictures=attached_pictures(view),
+            high_res_first=view.high_res_top1,
             memories=len(view.rounds),
             facts=len(facts),
         )
@@ -386,6 +403,7 @@ class Reader:
         cache_scope: str | None = None,
         schema: type[ReaderOutput] | type[NotedReaderOutput] = ReaderOutput,
         pictures: Sequence[tuple[str, str]] = (),
+        high_res_first: bool = False,
         **span_attrs: object,
     ) -> ReaderOutput | NotedReaderOutput:
         """组装请求。纯文本时 user 消息是一个字符串（与 N4 之前的请求逐字相同，缓存照常命中）；
@@ -413,9 +431,12 @@ class Reader:
                         "descriptions may leave out.",
                     }
                 )
-                for label, url in pictures:
+                for idx, (label, url) in enumerate(pictures):
                     blocks.append({"type": "text", "text": f"\n{label}:"})
-                    blocks.append({"type": "image_url", "image_url": {"url": url}})
+                    img_obj: dict[str, str] = {"url": url}
+                    if idx == 0 and high_res_first:
+                        img_obj["detail"] = "high"
+                    blocks.append({"type": "image_url", "image_url": img_obj})
             blocks.append({"type": "text", "text": f"\n\n{tail}"})
             content = blocks
             span_attrs = {**span_attrs, "pictures": len(pictures)}

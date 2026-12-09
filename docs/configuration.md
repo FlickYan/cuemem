@@ -194,6 +194,11 @@ API Key 不属于配置：它们放在环境变量或数据目录的 `.env` 里�
 | `controller` | `controller_model.json` | 检索控制器的模型文件（相对路径相对 `src/cuemem/read/`） |
 | `adaptive_l2_followup` | `false` | L2 按需补检索：`true` 时仅在聚合计数/列举题保留最多 1 轮充分性检查，其余跳过以省 ~30% L2 成本 |
 | `online_calibration` | `false` | 开启在线轻量 Bandit 门控校准，利用 `memory_search` 等隐式反馈实时纠偏跨域门控漂移 |
+| `aggregation_rollup` | `false` | 聚合题结构化实体-类别账本视图：计数/求和/列举时从全空间去重汇总事实，防 Top-K 漏数 |
+| `l1_notes` | `false` | L1 档位开启轻量笔记式阅读（Chain-of-Note），免触发 L2 规划与多子查询 |
+| `adaptive_high_res` | `false` | 两阶段高分原图再感知：视觉细节/文字/计数题将 Top-1 附图提至高分辨率并附 `detail="high"` |
+| `high_res_visual_side` | `1536` | 开启 `adaptive_high_res` 时 Top-1 原图的最长边像素上限（`768`–`4096`） |
+| `bandit_state_path` | `null` | 在线 Bandit 校准状态的 JSON 持久化路径（`null` 表示仅内存保存） |
 
 ### `consolidation`
 
