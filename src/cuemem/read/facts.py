@@ -23,6 +23,7 @@ from cuemem.core.timeutil import day, partial_date_start
 from cuemem.core.trace import span
 from cuemem.embed.base import TextEmbedder
 from cuemem.read.query import TimeRange
+from cuemem.read.rollup import AggregationRollup
 from cuemem.store.sqlite import MemoryDB
 from cuemem.store.vector import VectorStore
 
@@ -55,6 +56,11 @@ class MemoryView:
     media: dict[str, MediaItem] = field(default_factory=dict)
     image_mode: ImageMode = "context"
     attach: list[str] = field(default_factory=list)
+    # 聚合账本（v0.12）：aggregation_rollup 开启且问题为计数/求和/列举时由全空间事实生成
+    rollup: AggregationRollup | None = None
+    # 两阶段高分原图再感知（v0.12）：细节视觉题时 Top-1 附图提至高分辨率 + detail="high"
+    high_res_top1: bool = False
+    high_res_max_side: int = 1536
 
 
 class FactAugmentedRetriever:

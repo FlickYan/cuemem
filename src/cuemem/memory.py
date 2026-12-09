@@ -73,8 +73,10 @@ from cuemem.read.l2 import L2Config, L2Retriever
 from cuemem.read.naive import NaiveRetriever
 from cuemem.read.plan import QueryPlan, rule_plan
 from cuemem.read.probe import Probe
+from cuemem.read.query import analyze as analyze_query
 from cuemem.read.reader import Reader
 from cuemem.read.rerank import Reranker
+from cuemem.read.rollup import build_aggregation_rollup
 from cuemem.store.files import (
     lock_database,
     opening,
@@ -500,8 +502,23 @@ class MemorySystem:
         # scripts/n11_controller_v2.py（v2，默认）训练导出；没有时退回规则版
         self.learned = load_controller(settings)
         self.calibrator: OnlineGateCalibrator | None = None
+        self._bandit_path: Path | None = None
         if settings.retrieval.online_calibration and self.learned is not None:
-            self.calibrator = OnlineGateCalibrator(len(self.learned.model.features))
+            n_feat = len(self.learned.model.features)
+            raw_path = settings.retrieval.bandit_state_path
+            if raw_path:
+                self._bandit_path = Path(raw_path)
+            if self._bandit_path is not None and self._bandit_path.is_file():
+                try:
+                    loaded_cal = OnlineGateCalibrator.load(self._bandit_path)
+                    if loaded_cal.n_features == n_feat:
+                        self.calibrator = loaded_cal
+                except (OSError, ValueError, KeyError) as exc:
+                    logger.warning(
+                        "Failed to load bandit state from %s: %s", self._bandit_path, exc
+                    )
+            if self.calibrator is None:
+                self.calibrator = OnlineGateCalibrator(n_feat)
             self.learned.calibrator = self.calibrator
         self.router = LLMRouter(llm)
         self.reader = Reader(llm)
@@ -2161,7 +2178,8 @@ class MemorySystem:
                     question, recall.view, question_time=when, cache_scope=cache_scope
                 )
             elif recall is not None and recall.level == "l1":
-                if notes:  # 笔记式阅读用规则版计划给阅读提示（不调用规划模型）
+                use_l1_notes = self.settings.retrieval.l1_notes if notes is None else notes
+                if use_l1_notes:  # 笔记式阅读用规则版计划给阅读提示（不调用规划模型）
                     answer = self.reader.answer_deep(
                         question,
                         recall.view,
@@ -2428,6 +2446,7 @@ class MemorySystem:
                 image_mode=image_mode(cfg),
                 attach=result.attach,
             )
+            self._enhance_view(space_id, question, when, view, hidden=hidden)
             return Recall(
                 "l1", view, decision, used, candidates=candidates, probe_features=probe_features
             )
@@ -2451,6 +2470,7 @@ class MemorySystem:
             image_mode=image_mode(l2_cfg.l1),
             attach=deep.attach,
         )
+        self._enhance_view(space_id, question, when, view, hidden=hidden)
         return Recall(
             "l2",
             view,
@@ -2461,6 +2481,33 @@ class MemorySystem:
             candidates=candidates,
             probe_features=probe_features,
         )
+
+    def _enhance_view(
+        self,
+        space_id: str,
+        question: str,
+        when: datetime,
+        view: MemoryView,
+        *,
+        hidden: frozenset[str] = frozenset(),
+    ) -> None:
+        """应用 v0.12 读取增强（全部默认关闭，不影响冻结评测结果）：
+
+        1. `aggregation_rollup`：聚合计数/求和/列举题附带全空间去重结构化账本；
+        2. `adaptive_high_res`：视觉细节/读字/计数题将 Top-1 附图提至高分辨率。
+        """
+        ret = self.settings.retrieval
+        if not ret.aggregation_rollup and not ret.adaptive_high_res:
+            return
+        q = analyze_query(question, when)
+        if ret.aggregation_rollup and q.aggregation:
+            all_facts = self.db.get_facts(space_id)
+            view.rollup = build_aggregation_rollup(
+                all_facts, q, seed_facts=view.facts, hidden=hidden
+            )
+        if ret.adaptive_high_res and q.visual_detail and view.attach:
+            view.high_res_top1 = True
+            view.high_res_max_side = ret.high_res_visual_side
 
     def expired_ids(self, space_id: str, now: datetime) -> frozenset[str]:
         """已经过期的检索单元、事实与图片的 ID（见 expiry.expired_ids）。"""
@@ -2479,6 +2526,10 @@ class MemorySystem:
         不经过它。"""
         view = recall.view
         media = {mid: m for mid, m in view.media.items() if mid not in gone}
+        rollup = view.rollup
+        if rollup is not None:
+            kept_entries = tuple(e for e in rollup.entries if e.fact.id not in gone)
+            rollup = replace(rollup, entries=kept_entries) if kept_entries else None
         view = replace(
             view,
             rounds=[h for h in view.rounds if h.unit.id not in gone],
@@ -2486,6 +2537,7 @@ class MemorySystem:
             core=self.visible_core(space_id, view.core, now),
             media=media,
             attach=[mid for mid in view.attach if mid in media],
+            rollup=rollup,
         )
         return replace(recall, view=view)
 
@@ -2544,7 +2596,7 @@ class MemorySystem:
         ):
             return None
         z, base_logit = self.learned.model.gate_logit(recall.probe_features)
-        return self.calibrator.update(
+        updated = self.calibrator.update(
             z,
             base_logit,
             needed_memory=needed_memory,
@@ -2552,6 +2604,20 @@ class MemorySystem:
             from_l0=recall.level == "l0",
             fallback_triggered=fallback_triggered,
         )
+        if self._bandit_path is not None:
+            try:
+                self.calibrator.save(self._bandit_path)
+            except OSError as exc:
+                logger.warning("Failed to save bandit state to %s: %s", self._bandit_path, exc)
+        return updated
+
+    def calibration_stats(self) -> dict[str, Any] | None:
+        """返回在线 Bandit 门控校准器的实时统计摘要；未启用在线校准时返回 None。"""
+        if self.calibrator is None:
+            return None
+        stats = self.calibrator.stats()
+        stats["state_path"] = str(self._bandit_path) if self._bandit_path is not None else None
+        return stats
 
     def search_by_image(
         self, space_id: str, image: Path, k: int = 5

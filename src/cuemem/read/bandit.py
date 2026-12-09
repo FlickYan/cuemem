@@ -21,6 +21,8 @@ from typing import Any
 
 import numpy as np
 
+from cuemem.envfile import atomic_write_text
+
 
 def _sigmoid(x: float) -> float:
     if x >= 0.0:
@@ -164,7 +166,7 @@ class OnlineGateCalibrator:
 
     def save(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(self.to_dict(), indent=2) + "\n", encoding="utf-8")
+        atomic_write_text(path, json.dumps(self.to_dict(), indent=2) + "\n")
 
     @classmethod
     def from_dict(

@@ -194,6 +194,11 @@ Retrieval sizes and the controller.
 | `controller` | `controller_model.json` | The retrieval controller's model file (a relative path is relative to `src/cuemem/read/`) |
 | `adaptive_l2_followup` | `false` | Adaptive L2 follow-up: when `true`, runs at most 1 sufficiency check on aggregation queries and skips follow-ups on non-aggregation queries |
 | `online_calibration` | `false` | Enable online lightweight contextual-bandit gate calibration using implicit feedback such as `memory_search` fallbacks |
+| `aggregation_rollup` | `false` | Build a deduplicated entity-category structured ledger across all sessions on aggregation (counting/summing/listing) queries |
+| `l1_notes` | `false` | Enable lightweight Chain-of-Note reading on L1 answers without triggering L2 planning or sub-queries |
+| `adaptive_high_res` | `false` | Promote the Top-1 re-perception image to high resolution with `detail="high"` on visual detail, text, or counting queries |
+| `high_res_visual_side` | `1536` | Longest-edge pixel cap (`768`–`4096`) for the Top-1 re-perception image when `adaptive_high_res` is enabled |
+| `bandit_state_path` | `null` | Optional JSON file path for atomic persistence of online Bandit calibration state (`null` keeps state in memory only) |
 
 ### `consolidation`
 
