@@ -14,6 +14,7 @@ show_expired 时列出、标着 expired；cuemem inspect facts 是检查用的�
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -24,6 +25,19 @@ from cuemem.core.timeutil import expiry_instant
 
 if TYPE_CHECKING:
     from cuemem.store.sqlite import MemoryDB
+
+_EXPIRY_CACHE_MAX = 128
+
+
+@dataclass(frozen=True)
+class _ExpiryCacheEntry:
+    """单空间的过期集合缓存项（v0.16）：在版本不变且 `now` 仍处于 `[prev_cutoff, next_cutoff)`
+    区间内时，过期集合数学上完全不变，O(1) 直接返回。"""
+
+    version: tuple[int, ...]
+    prev_cutoff: datetime | None
+    next_cutoff: datetime | None
+    ids: frozenset[str]
 
 
 @dataclass
@@ -91,22 +105,67 @@ def expired_ids(db: MemoryDB, space: str, now: datetime) -> frozenset[str]:
 
     没有带过期时间的发言时（绝大多数空间，评测的空间都是）只查一次 turn_meta、返回空集合。
     否则只看过期发言所在的会话：检索单元与事实的出处都是同一会话里的发言（对账合并来源时沿用
-    旧事实的会话），图片按它出自的发言。规则同 Sources.expired：出处各句都过期了才算。"""
+    旧事实的会话），图片按它出自的发言。规则同 Sources.expired：出处各句都过期了才算。
+
+    v0.16：按 `(db.space_version(space), [prev_cutoff, next_cutoff))` 缓存结果，空间无变更且
+    墙上时间未跨过下一个过期点时 O(1) 返回，避免每次检索重复扫描 SQLite 与 JSON 解码。"""
+    cache: OrderedDict[str, _ExpiryCacheEntry] | None = getattr(db, "_expiry_cache", None)
+    version_fn = getattr(db, "space_version", None)
+    lock = getattr(db, "_lock", None)
+    version: tuple[int, ...] | None = version_fn(space) if callable(version_fn) else None
+
+    if cache is not None and version is not None and lock is not None:
+        with lock:
+            cached = cache.get(space)
+            if (
+                cached is not None
+                and cached.version == version
+                and (cached.prev_cutoff is None or now >= cached.prev_cutoff)
+                and (cached.next_cutoff is None or now < cached.next_cutoff)
+            ):
+                cache.move_to_end(space)
+                return cached.ids
+
     stamps = db.expiring_turns(space)
-    gone = {turn for turn, stamp in stamps.items() if expiry_instant(stamp) <= now}
+    prev_cutoff: datetime | None = None
+    next_cutoff: datetime | None = None
+    gone: set[str] = set()
+    for turn, stamp in stamps.items():
+        instant = expiry_instant(stamp)
+        if instant <= now:
+            gone.add(turn)
+            if prev_cutoff is None or instant > prev_cutoff:
+                prev_cutoff = instant
+        elif next_cutoff is None or instant < next_cutoff:
+            next_cutoff = instant
+
     if not gone:
-        return frozenset()
-    turns = sorted(gone)
-    within = sorted(db.turn_sessions(space, turns))
+        result: frozenset[str] = frozenset()
+    else:
+        turns = sorted(gone)
+        within = sorted(db.turn_sessions(space, turns))
 
-    def dead(turn_ids: Sequence[str]) -> bool:
-        return bool(turn_ids) and all(t in gone for t in turn_ids)
+        def dead(turn_ids: Sequence[str]) -> bool:
+            return bool(turn_ids) and all(t in gone for t in turn_ids)
 
-    # 只读 ID 与出处两列（第七轮体检 P5）：以前给这些会话的每个检索单元、每条事实都构造一个
-    # pydantic 模型，2 万句发言的空间里过期 4000 句时每次检索要多花 1 秒以上
-    ids = {uid for uid, sources in db.sources_in(space, within) if dead(sources)}
-    ids.update(db.media_of_turns(space, turns))
-    return frozenset(ids)
+        # 只读 ID 与出处两列（第七轮体检 P5）：以前给这些会话的每个检索单元、每条事实都构造一个
+        # pydantic 模型，2 万句发言的空间里过期 4000 句时每次检索要多花 1 秒以上
+        ids = {uid for uid, sources in db.sources_in(space, within) if dead(sources)}
+        ids.update(db.media_of_turns(space, turns))
+        result = frozenset(ids)
+
+    if cache is not None and version is not None and lock is not None:
+        with lock:
+            cache[space] = _ExpiryCacheEntry(
+                version=version,
+                prev_cutoff=prev_cutoff,
+                next_cutoff=next_cutoff,
+                ids=result,
+            )
+            cache.move_to_end(space)
+            while len(cache) > _EXPIRY_CACHE_MAX:
+                cache.popitem(last=False)
+    return result
 
 
 def expired_entity_ids(

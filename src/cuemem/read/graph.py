@@ -22,13 +22,12 @@ from __future__ import annotations
 import math
 import re
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 import numpy as np
 
-from cuemem.core.models import Entity, Fact
 from cuemem.store.sqlite import MemoryDB
 from cuemem.store.vector import VectorStore
 from cuemem.write.entities import is_generic, normalize_name
@@ -37,6 +36,80 @@ if TYPE_CHECKING:  # 建图时才导入 scipy（图扩散默认关闭）：打�
     from scipy import sparse
 
 NodeKind = str  # "entity" / "fact" / "round"
+
+_WORD_RUN = re.compile(r"\w+")
+_WORD_CHAR = re.compile(r"\w")
+_LEADING_WORD = re.compile(r"^\w+")
+
+
+class _AliasMatcher:
+    """基于首词倒排的最长优先别名扫描器（v0.16）。
+
+    语义与 `re.compile(rf"(?<![\\w])(?:{body})(?![\\w])", re.IGNORECASE).findall(text)` 完全等价
+    （长别名优先、从左到右不重叠消费），但将单次文本扫描从 O(文本长度 × 别名数) 的 NFA 回溯
+    降至 O(文本词数) 的哈希查表。遇到非 `\\w` 开头别名或 `casefold()` 改变长度的罕见文本时自动
+    退回正则，保证 100% 边界等价。
+    """
+
+    def __init__(self, aliases: Mapping[str, str]) -> None:
+        self._aliases = dict(aliases)
+        self._by_first: dict[str, list[tuple[str, int, bool]]] = defaultdict(list)
+        self._fallback: re.Pattern[str] | None = None
+        if not aliases:
+            return
+        has_special = False
+        for alias in aliases:
+            m = _LEADING_WORD.match(alias)
+            if m is None or len(alias.casefold()) != len(alias):
+                has_special = True
+                break
+            first = m.group(0)
+            self._by_first[first].append((alias, len(alias), len(first) == len(alias)))
+        if has_special:
+            self._by_first.clear()
+            self._fallback = _alias_pattern(self._aliases)
+        else:
+            for bucket in self._by_first.values():
+                if len(bucket) > 1:
+                    bucket.sort(key=lambda item: item[1], reverse=True)
+
+    def find(self, text: str) -> set[str]:
+        if not self._aliases:
+            return set()
+        if self._fallback is not None:
+            return {m.casefold() for m in self._fallback.findall(text)}
+        folded = text.casefold()
+        if len(folded) != len(text):
+            if self._fallback is None:
+                self._fallback = _alias_pattern(self._aliases)
+            return {m.casefold() for m in self._fallback.findall(text)} if self._fallback else set()
+        found: set[str] = set()
+        n = len(folded)
+        cursor = 0
+        by_first = self._by_first
+        for match in _WORD_RUN.finditer(folded):
+            start = match.start()
+            if start < cursor:
+                continue
+            bucket = by_first.get(match.group(0))
+            if bucket is None:
+                continue
+            tok_end = match.end()
+            for alias, alen, single in bucket:
+                if single:
+                    found.add(alias)
+                    cursor = tok_end
+                    break
+                end = start + alen
+                if (
+                    end <= n
+                    and folded.startswith(alias, start)
+                    and (end == n or _WORD_CHAR.match(folded, end) is None)
+                ):
+                    found.add(alias)
+                    cursor = end
+                    break
+        return found
 
 
 @dataclass(frozen=True)
@@ -63,56 +136,71 @@ class MemoryGraph:
     entity_degree: dict[str, int]
     hubs: set[str]
     stats: dict[str, int] = field(default_factory=dict)
+    _alias_matcher: _AliasMatcher | None = field(default=None, repr=False, compare=False)
+    _transition_t: sparse.csr_matrix | None = field(default=None, repr=False, compare=False)
+    _dangling: np.ndarray | None = field(default=None, repr=False, compare=False)
+    _has_dangling: bool | None = field(default=None, repr=False, compare=False)
 
     @classmethod
     def build(
         cls, db: MemoryDB, vectors: VectorStore, space_id: str, cfg: GraphConfig
     ) -> MemoryGraph:
-        facts = db.get_facts(space_id)
-        entities = {e.id: e for e in db.get_entities(space_id)}
-        rounds = db.list_units(space_id, kinds=["round"])
+        fact_rows, entity_rows, round_rows = db.graph_rows(space_id)
 
         degree: dict[str, int] = defaultdict(int)
-        for fact in facts:
-            for eid in _fact_entities(fact):
+        fact_entities: list[list[str]] = []
+        for _, subject_id, entity_ids, _ in fact_rows:
+            eids = _unique_eids(subject_id, entity_ids)
+            fact_entities.append(eids)
+            for eid in eids:
                 degree[eid] += 1
-        hub_limit = max(10, cfg.hub_ratio * len(facts))
+        hub_limit = max(10, cfg.hub_ratio * len(fact_rows))
         hubs = {eid for eid, n in degree.items() if n > hub_limit}
-        kept = [e for e in entities.values() if e.id not in hubs]
+        kept = [(eid, name, aliases) for eid, name, aliases in entity_rows if eid not in hubs]
 
-        ids = [e.id for e in kept] + [f.id for f in facts] + [r.id for r in rounds]
-        kinds = ["entity"] * len(kept) + ["fact"] * len(facts) + ["round"] * len(rounds)
+        ids = (
+            [eid for eid, _, _ in kept]
+            + [fid for fid, _, _, _ in fact_rows]
+            + [rid for rid, _, _ in round_rows]
+        )
+        kinds = ["entity"] * len(kept) + ["fact"] * len(fact_rows) + ["round"] * len(round_rows)
         index = {node: i for i, node in enumerate(ids)}
         edges: dict[tuple[int, int], float] = {}
 
         def connect(a: str, b: str, weight: float = 1.0) -> None:
-            if a in index and b in index and a != b:
-                i, j = sorted((index[a], index[b]))
-                edges[(i, j)] = max(edges.get((i, j), 0.0), weight)
+            ia = index.get(a)
+            ib = index.get(b)
+            if ia is not None and ib is not None and ia != ib:
+                key = (ia, ib) if ia < ib else (ib, ia)
+                prev = edges.get(key)
+                if prev is None or weight > prev:
+                    edges[key] = weight
 
-        turn_to_round = {t: r.id for r in rounds for t in r.source_turn_ids}
-        for fact in facts:
-            for eid in _fact_entities(fact):
-                connect(fact.id, eid)
-            for turn_id in fact.source_turn_ids:
-                if turn_id in turn_to_round:
-                    connect(fact.id, turn_to_round[turn_id])
+        turn_to_round = {t: rid for rid, _, turn_ids in round_rows for t in turn_ids}
+        for (fid, _, _, source_turn_ids), eids in zip(fact_rows, fact_entities, strict=True):
+            for eid in eids:
+                connect(fid, eid)
+            for turn_id in source_turn_ids:
+                rid = turn_to_round.get(turn_id)
+                if rid is not None:
+                    connect(fid, rid)
         stats = {"fact_entity_or_round": len(edges)}
 
-        alias_to_entity = _alias_map(kept, cfg.min_alias_chars)
-        pattern = _alias_pattern(alias_to_entity)
-        if cfg.mention_edges and pattern is not None:
+        alias_to_entity = _alias_map_rows(kept, cfg.min_alias_chars)
+        matcher = _AliasMatcher(alias_to_entity) if alias_to_entity else None
+        if cfg.mention_edges and matcher is not None:
             before = len(edges)
-            for unit in rounds:
-                for alias in {m.casefold() for m in pattern.findall(unit.text)}:
+            for rid, text, _ in round_rows:
+                for alias in matcher.find(text):
                     mentioned = alias_to_entity.get(alias)
                     if mentioned is not None:
-                        connect(mentioned, unit.id)
+                        connect(mentioned, rid)
             stats["entity_round"] = len(edges) - before
 
-        if cfg.similar_edges and len(facts) > 1:
+        if cfg.similar_edges and len(fact_rows) > 1:
             before = len(edges)
-            for a, b, weight in _similar_pairs(vectors, space_id, facts, cfg):
+            fact_ids = [fid for fid, _, _, _ in fact_rows]
+            for a, b, weight in _similar_pairs(vectors, space_id, fact_ids, cfg):
                 connect(a, b, weight)
             stats["fact_fact"] = len(edges) - before
 
@@ -126,28 +214,48 @@ class MemoryGraph:
         out_weight = np.asarray(adjacency.sum(axis=1)).ravel()
         inverse = np.divide(1.0, out_weight, out=np.zeros_like(out_weight), where=out_weight > 0)
         transition = sparse.csr_matrix(sparse.diags(inverse) @ adjacency)
+        transition_t = transition.T.tocsr()
+        dangling = out_weight == 0
+        has_dangling = bool(dangling.any())
         stats.update(
-            nodes=n, edges=len(edges), entities=len(kept), facts=len(facts), rounds=len(rounds)
+            nodes=n,
+            edges=len(edges),
+            entities=len(kept),
+            facts=len(fact_rows),
+            rounds=len(round_rows),
         )
         return cls(
             ids=ids,
             kinds=kinds,
             transition=transition,
             index=index,
-            alias_pattern=pattern,
+            alias_pattern=None,
             alias_to_entity=alias_to_entity,
             entity_degree=dict(degree),
             hubs=hubs,
             stats=stats,
+            _alias_matcher=matcher,
+            _transition_t=transition_t,
+            _dangling=dangling,
+            _has_dangling=has_dangling,
         )
 
     def link_entities(self, texts: Sequence[str]) -> dict[str, float]:
         """在问题与规划出的实体名里找出图中的实体。越专指（连着的事实越少）的实体权重越高。"""
-        if self.alias_pattern is None:
+        matcher = self._alias_matcher
+        pattern = self.alias_pattern
+        if matcher is None and pattern is None:
             return {}
         found: dict[str, float] = {}
         for text in texts:
-            for alias in {m.casefold() for m in self.alias_pattern.findall(text)}:
+            aliases = (
+                matcher.find(text)
+                if matcher is not None
+                else {m.casefold() for m in pattern.findall(text)}
+                if pattern is not None
+                else set()
+            )
+            for alias in aliases:
                 eid = self.alias_to_entity.get(alias)
                 if eid is not None and eid in self.index:
                     found[eid] = 1.0 / math.log2(2 + self.entity_degree.get(eid, 0))
@@ -157,18 +265,30 @@ class MemoryGraph:
         """以 seeds（节点 ID → 权重）为重启分布的 PageRank，返回各节点的分数（总和为 1）。"""
         start = np.zeros(len(self.ids))
         for node, weight in seeds.items():
-            if node in self.index and weight > 0:
-                start[self.index[node]] += weight
-        if start.sum() == 0:
+            idx = self.index.get(node)
+            if idx is not None and weight > 0:
+                start[idx] += weight
+        total = start.sum()
+        if total == 0:
             return {}
-        start /= start.sum()
-        transposed = self.transition.T.tocsr()
-        dangling = np.asarray(self.transition.sum(axis=1)).ravel() == 0
+        start /= total
+        if self._transition_t is None:
+            self._transition_t = self.transition.T.tocsr()
+        if self._dangling is None:
+            self._dangling = np.asarray(self.transition.sum(axis=1)).ravel() == 0
+            self._has_dangling = bool(self._dangling.any())
+        transposed = self._transition_t
+        dangling = self._dangling
+        has_dangling = bool(self._has_dangling)
+        damping = cfg.damping
+        restart = (1.0 - damping) * start
         scores = start.copy()
         for _ in range(cfg.iterations):
             # 没有出边的节点（孤立的轮）把分数交回种子分布，保证总和不变
-            spread = transposed @ scores + scores[dangling].sum() * start
-            updated = (1 - cfg.damping) * start + cfg.damping * spread
+            spread = transposed @ scores
+            if has_dangling:
+                spread = spread + scores[dangling].sum() * start
+            updated = restart + damping * spread
             if np.abs(updated - scores).sum() < cfg.tolerance:
                 scores = updated
                 break
@@ -185,26 +305,30 @@ class MemoryGraph:
         return sorted(items, key=lambda item: (-item[1], item[0]))
 
 
-def _fact_entities(fact: Fact) -> list[str]:
-    return list(dict.fromkeys([fact.subject_id, *fact.entity_ids]))
+def _unique_eids(subject_id: str, entity_ids: Sequence[str]) -> list[str]:
+    if not entity_ids:
+        return [subject_id]
+    return list(dict.fromkeys([subject_id, *entity_ids]))
 
 
-def _alias_map(entities: Sequence[Entity], min_chars: int) -> dict[str, str]:
+def _alias_map_rows(
+    entities: Sequence[tuple[str, str, list[str]]], min_chars: int
+) -> dict[str, str]:
     """名字与别名（小写）→ 实体 ID。泛称（"my dog""那只金毛"）与太短的名字不用。
 
     同一个名字对应多个实体时（两个不同的 "Sarah"），按出现顺序保留第一个。
     """
     out: dict[str, str] = {}
-    for entity in entities:
-        for name in [entity.name, *entity.aliases]:
-            key = name.strip().casefold()
-            if len(key) < min_chars or is_generic(name) or not normalize_name(name):
+    for entity_id, name, aliases in entities:
+        for raw in (name, *aliases):
+            key = raw.strip().casefold()
+            if len(key) < min_chars or is_generic(raw) or not normalize_name(raw):
                 continue
-            out.setdefault(key, entity.id)
+            out.setdefault(key, entity_id)
     return out
 
 
-def _alias_pattern(aliases: dict[str, str]) -> re.Pattern[str] | None:
+def _alias_pattern(aliases: Mapping[str, str]) -> re.Pattern[str] | None:
     if not aliases:
         return None
     ordered = sorted(aliases, key=len, reverse=True)  # 长名字优先："Linda Woo" 先于 "Linda"
@@ -213,22 +337,38 @@ def _alias_pattern(aliases: dict[str, str]) -> re.Pattern[str] | None:
 
 
 def _similar_pairs(
-    vectors: VectorStore, space_id: str, facts: Sequence[Fact], cfg: GraphConfig
+    vectors: VectorStore, space_id: str, fact_ids: Sequence[str], cfg: GraphConfig
 ) -> list[tuple[str, str, float]]:
-    stored = vectors.dense_vectors(space_id, [f.id for f in facts])
-    ids = [f.id for f in facts if f.id in stored]
+    stored = vectors.dense_vectors(space_id, fact_ids)
+    ids = [fid for fid in fact_ids if fid in stored]
     if len(ids) < 2:
         return []
-    matrix = np.vstack([stored[i] for i in ids]).astype(np.float64)
+    matrix = np.vstack([stored[i] for i in ids]).astype(np.float32, copy=False)
     norms = np.linalg.norm(matrix, axis=1, keepdims=True)
-    matrix = matrix / np.where(norms == 0, 1.0, norms)
-    similarity = matrix @ matrix.T
+    norms[norms == 0] = 1.0
+    unit = (matrix / norms).astype(np.float32, copy=False)
+    similarity = unit @ unit.T
     np.fill_diagonal(similarity, -1.0)
-    pairs: list[tuple[str, str, float]] = []
+    rows_above, cols_above = np.nonzero(similarity >= cfg.similar_threshold)
+    if rows_above.size == 0:
+        return []
     k = min(cfg.similar_k, len(ids) - 1)
-    for i in range(len(ids)):
-        neighbours = np.argpartition(-similarity[i], k - 1)[:k]
-        for j in neighbours:
-            if similarity[i, j] >= cfg.similar_threshold:
-                pairs.append((ids[i], ids[j], float(similarity[i, j])))
+    pairs: list[tuple[str, str, float]] = []
+    splits = np.flatnonzero(np.diff(rows_above)) + 1
+    starts = np.empty(splits.size + 1, dtype=np.intp)
+    starts[0] = 0
+    starts[1:] = splits
+    ends = np.empty(splits.size + 1, dtype=np.intp)
+    ends[:-1] = splits
+    ends[-1] = rows_above.size
+    for s, e in zip(starts, ends, strict=True):
+        r = int(rows_above[s])
+        cols = cols_above[s:e]
+        if cols.size > k:
+            vals = similarity[r, cols]
+            cols = cols[np.argpartition(-vals, k - 1)[:k]]
+        src = ids[r]
+        for c in cols:
+            ci = int(c)
+            pairs.append((src, ids[ci], float(similarity[r, ci])))
     return pairs
