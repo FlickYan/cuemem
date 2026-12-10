@@ -13,6 +13,7 @@ LoCoMo 10/40、MemLens 6/40）：
 
 from __future__ import annotations
 
+import functools
 import re
 from collections import defaultdict
 from collections.abc import Collection, Sequence
@@ -192,6 +193,12 @@ def _stem_en(word: str) -> str:
     return word
 
 
+@functools.lru_cache(maxsize=2048)
+def _pred_tokens(predicate: str) -> frozenset[str]:
+    """缓存谓词词元集（单空间几千条事实往往只共享几十个谓词，避免重复正则分词）。"""
+    return frozenset(_tokens(predicate.replace("_", " ")))
+
+
 def _tokens(text: str) -> set[str]:
     norm = cue_text(text.lower())
     out: set[str] = set()
@@ -229,6 +236,232 @@ def _fact_moment(fact: Fact) -> datetime:
     return fact.recorded_at.replace(tzinfo=None)
 
 
+class RollupIndex:
+    """空间级结构化聚合倒排索引（v0.15）：按 `derived_version` 缓存复用。
+
+    建索引时预计算每条事实的 `(subject_lower, predicate_lower)` 桶、谓词词元倒排与正文词元倒排；
+    查询时只访问词面命中或展开桶内的少量候选事实（例如 5,000 条中仅 20–50 条），避免每次
+    查询重复从 SQLite 构造全部 Pydantic `Fact` 并全表正则分词。
+    """
+
+    def __init__(self, facts: Sequence[Fact]) -> None:
+        self.facts: tuple[Fact, ...] = tuple(facts)
+        buckets: dict[tuple[str, str], list[int]] = defaultdict(list)
+        pred_token_to_buckets: dict[str, set[tuple[str, str]]] = defaultdict(set)
+        body_postings: dict[str, list[int]] = defaultdict(list)
+        pred_tokens_by_idx: list[frozenset[str]] = []
+        body_tokens_by_idx: list[frozenset[str]] = []
+        buckets_by_idx: list[tuple[str, str]] = []
+        norm_obj_by_idx: list[str] = []
+        moment_by_idx: list[datetime] = []
+
+        for idx, fact in enumerate(self.facts):
+            bucket = (fact.subject.lower(), fact.predicate.lower())
+            buckets[bucket].append(idx)
+            buckets_by_idx.append(bucket)
+            ptoks = _pred_tokens(fact.predicate)
+            pred_tokens_by_idx.append(ptoks)
+            for tok in ptoks:
+                pred_token_to_buckets[tok].add(bucket)
+            btoks = frozenset(_tokens(f"{fact.object} {fact.statement}"))
+            body_tokens_by_idx.append(btoks)
+            for tok in btoks:
+                body_postings[tok].append(idx)
+            norm_obj_by_idx.append(_norm_key(fact.object) or _norm_key(fact.statement))
+            moment_by_idx.append(_fact_moment(fact))
+
+        self._buckets: dict[tuple[str, str], tuple[int, ...]] = {
+            k: tuple(v) for k, v in buckets.items()
+        }
+        self._pred_token_to_buckets: dict[str, frozenset[tuple[str, str]]] = {
+            k: frozenset(v) for k, v in pred_token_to_buckets.items()
+        }
+        self._body_postings: dict[str, tuple[int, ...]] = {
+            k: tuple(v) for k, v in body_postings.items()
+        }
+        self._pred_tokens = tuple(pred_tokens_by_idx)
+        self._body_tokens = tuple(body_tokens_by_idx)
+        self._buckets_by_idx = tuple(buckets_by_idx)
+        self._norm_obj = tuple(norm_obj_by_idx)
+        self._moments = tuple(moment_by_idx)
+        self._current_non_neg = sum(1 for f in self.facts if f.is_current and not f.negated)
+        self._current_all = sum(1 for f in self.facts if f.is_current)
+        self._all_non_neg = sum(1 for f in self.facts if not f.negated)
+
+    def _eligible(self, fact: Fact, *, wants_history: bool, wants_neg: bool) -> bool:
+        return (wants_history or fact.is_current) and (wants_neg or not fact.negated)
+
+    def query(
+        self,
+        query: QueryInfo,
+        *,
+        seed_facts: Sequence[FactHit] = (),
+        hidden: Collection[str] = (),
+        max_items: int = 40,
+        max_tokens: int = 900,
+    ) -> AggregationRollup | None:
+        if not self.facts:
+            return None
+        hidden_set = frozenset(hidden) if hidden else frozenset()
+        wants_neg = bool(_NEGATION_QUERY.search(query.text))
+        wants_history = query.wants_history
+
+        if not hidden_set:
+            if wants_history:
+                total_scanned = len(self.facts) if wants_neg else self._all_non_neg
+            else:
+                total_scanned = self._current_all if wants_neg else self._current_non_neg
+        else:
+            total_scanned = sum(
+                1
+                for f in self.facts
+                if f.id not in hidden_set
+                and self._eligible(f, wants_history=wants_history, wants_neg=wants_neg)
+            )
+        if total_scanned == 0:
+            return None
+
+        q_tokens = _tokens(query.text)
+        if not q_tokens and not seed_facts:
+            return None
+
+        expanded_buckets: set[tuple[str, str]] = set()
+        matched_predicates: set[str] = set()
+
+        for tok in q_tokens:
+            for bucket in self._pred_token_to_buckets.get(tok, ()):
+                # 至少有一条有效事实在该桶中才展开
+                for idx in self._buckets[bucket]:
+                    fact = self.facts[idx]
+                    if fact.id not in hidden_set and self._eligible(
+                        fact, wants_history=wants_history, wants_neg=wants_neg
+                    ):
+                        expanded_buckets.add(bucket)
+                        matched_predicates.add(fact.predicate)
+                        break
+
+        for rank, fh in enumerate(seed_facts):
+            fact = fh.fact
+            if fact.id in hidden_set:
+                continue
+            bucket = (fact.subject.lower(), fact.predicate.lower())
+            seed_tokens = _tokens(
+                f"{fact.predicate.replace('_', ' ')} {fact.object} {fact.statement}"
+            )
+            if seed_tokens & q_tokens:
+                expanded_buckets.add(bucket)
+                matched_predicates.add(fact.predicate)
+            elif rank < 2 and fh.score >= 0.45:
+                b_indices = self._buckets.get(bucket, ())
+                eligible_in_bucket = 0
+                for idx in b_indices:
+                    bf = self.facts[idx]
+                    if bf.id not in hidden_set and self._eligible(
+                        bf, wants_history=wants_history, wants_neg=wants_neg
+                    ):
+                        eligible_in_bucket += 1
+                        if eligible_in_bucket >= 2:
+                            expanded_buckets.add(bucket)
+                            matched_predicates.add(fact.predicate)
+                            break
+
+        # 仅收集可能得分 > 0 的候选下标（展开桶 ∪ 正文词元倒排）
+        candidate_indices: set[int] = set()
+        for bucket in expanded_buckets:
+            candidate_indices.update(self._buckets.get(bucket, ()))
+        for tok in q_tokens:
+            candidate_indices.update(self._body_postings.get(tok, ()))
+
+        if not candidate_indices:
+            return None
+
+        seed_ids = {fh.fact.id for fh in seed_facts} if seed_facts else set()
+        scored: list[tuple[float, int]] = []
+        for idx in candidate_indices:
+            fact = self.facts[idx]
+            if fact.id in hidden_set or not self._eligible(
+                fact, wants_history=wants_history, wants_neg=wants_neg
+            ):
+                continue
+            bucket = self._buckets_by_idx[idx]
+            score = 2.5 if bucket in expanded_buckets else 0.0
+            pred_overlap = len(self._pred_tokens[idx] & q_tokens)
+            body_overlap = len(self._body_tokens[idx] & q_tokens)
+            score += 1.5 * pred_overlap + 1.0 * body_overlap
+            if fact.id in seed_ids and score > 0.0:
+                score += 0.5
+            if score > 0.0:
+                scored.append((score, idx))
+                if pred_overlap > 0 or bucket in expanded_buckets:
+                    matched_predicates.add(fact.predicate)
+
+        if not scored:
+            return None
+
+        # 3. 跨会话去重：相同 (subject, predicate, normalized_object) 合并为一条并记提及次数
+        dedup: dict[tuple[str, str, str], tuple[float, int, int]] = {}
+        for score, idx in scored:
+            fact = self.facts[idx]
+            key = (self._buckets_by_idx[idx][0], self._buckets_by_idx[idx][1], self._norm_obj[idx])
+            prev = dedup.get(key)
+            if prev is None:
+                dedup[key] = (score, idx, 1)
+            else:
+                prev_score, prev_idx, count = prev
+                prev_fact = self.facts[prev_idx]
+                keep_idx = prev_idx
+                if (self._moments[idx], fact.recorded_at, fact.id) < (
+                    self._moments[prev_idx],
+                    prev_fact.recorded_at,
+                    prev_fact.id,
+                ):
+                    keep_idx = idx
+                dedup[key] = (max(prev_score, score), keep_idx, count + 1)
+
+        ranked = sorted(
+            dedup.values(),
+            key=lambda item: (-item[0], self._moments[item[1]], self.facts[item[1]].id),
+        )
+        truncated = len(ranked) > max_items
+        selected = ranked[:max_items]
+
+        budgeted: list[tuple[int, int]] = []
+        used_tokens = _estimate_tokens(ROLLUP_HEADER)
+        for _score, idx, count in selected:
+            fact = self.facts[idx]
+            line_cost = _estimate_tokens(
+                f"[r1] ({day(fact.recorded_at)}; {fact.predicate}) {fact.statement}"
+            )
+            if budgeted and used_tokens + line_cost > max_tokens:
+                truncated = True
+                break
+            budgeted.append((idx, count))
+            used_tokens += line_cost
+
+        budgeted.sort(
+            key=lambda pair: (
+                self._moments[pair[0]],
+                self.facts[pair[0]].recorded_at,
+                self.facts[pair[0]].id,
+            )
+        )
+        entries = tuple(
+            RollupEntry(
+                fact=self.facts[idx],
+                mention_count=count,
+                in_range=query.time_range is not None
+                and query.time_range.contains(self._moments[idx]),
+            )
+            for idx, count in budgeted
+        )
+        return AggregationRollup(
+            entries=entries,
+            matched_predicates=tuple(sorted(matched_predicates)),
+            total_scanned=total_scanned,
+            truncated=truncated,
+        )
+
+
 def build_aggregation_rollup(
     facts: Sequence[Fact],
     query: QueryInfo,
@@ -260,19 +493,15 @@ def build_aggregation_rollup(
     if not q_tokens and not seed_facts:
         return None
 
-    # 统计 (subject, predicate) 桶大小，用于识别值得跨会话展开的多值谓词桶
+    # 统计 (subject, predicate) 桶大小，同时一次遍历完成谓词词面匹配（谓词经 LRU 缓存）
     bucket_counts: dict[tuple[str, str], int] = defaultdict(int)
-    for f in pool:
-        bucket_counts[(f.subject.lower(), f.predicate.lower())] += 1
-
-    # 1. 找到与问题直接词面匹配的谓词，以及种子召回事实中强相关的 (subject, predicate) 桶
     expanded_buckets: set[tuple[str, str]] = set()
     matched_predicates: set[str] = set()
-
     for f in pool:
-        pred_tokens = _tokens(f.predicate.replace("_", " "))
-        if pred_tokens & q_tokens:
-            expanded_buckets.add((f.subject.lower(), f.predicate.lower()))
+        bucket = (f.subject.lower(), f.predicate.lower())
+        bucket_counts[bucket] += 1
+        if _pred_tokens(f.predicate) & q_tokens:
+            expanded_buckets.add(bucket)
             matched_predicates.add(f.predicate)
 
     for rank, fh in enumerate(seed_facts):
@@ -293,10 +522,8 @@ def build_aggregation_rollup(
     seed_ids = {fh.fact.id for fh in seed_facts}
     for f in pool:
         bucket = (f.subject.lower(), f.predicate.lower())
-        score = 0.0
-        if bucket in expanded_buckets:
-            score += 2.5
-        pred_overlap = len(_tokens(f.predicate.replace("_", " ")) & q_tokens)
+        score = 2.5 if bucket in expanded_buckets else 0.0
+        pred_overlap = len(_pred_tokens(f.predicate) & q_tokens)
         body_overlap = len(_tokens(f"{f.object} {f.statement}") & q_tokens)
         score += 1.5 * pred_overlap + 1.0 * body_overlap
         if f.id in seed_ids and score > 0.0:

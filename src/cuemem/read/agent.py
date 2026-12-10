@@ -226,9 +226,20 @@ class ToolReader:
         if output is None:
             # 步数用完还没交卷：用标准 reader 读它检索到的全部记忆作答（并在结果里注明）
             details["forced_answer"] = True
+            forced_view = MemoryView(
+                rounds=session.rounds,
+                facts=session.facts,
+                core=core,
+                media=dict(recalled.media) if recalled is not None else {},
+                attach=list(recalled.attach) if recalled is not None else [],
+                rollup=recalled.rollup if recalled is not None else None,
+                conflicts=list(recalled.conflicts) if recalled is not None else [],
+                high_res_top1=recalled.high_res_top1 if recalled is not None else False,
+                high_res_max_side=recalled.high_res_max_side if recalled is not None else 1536,
+            )
             answer = self.reader.answer_with_memory(
                 question,
-                MemoryView(rounds=session.rounds, facts=session.facts, core=core),
+                forced_view,
                 question_time=question_time,
                 relative_time=True,
                 cache_scope=cache_scope,
@@ -270,7 +281,7 @@ def _with_recalled(
 ) -> str | list[dict[str, Any]]:
     """把控制器召回的记忆排进用户消息（与 L1 / L2 的 Reader 同一种排版），并登记到检索记录里，
     之后 memory_search 的结果编号接着往下排、已经给过的不再重复给。"""
-    if not view.rounds and not view.facts:
+    if not view.rounds and not view.facts and not (view.rollup and view.rollup.entries):
         text = f"{context}\n\nRecalled memories: none.\n\nQuestion: {question}"
         return text
     blocks, refs, facts = memory_blocks(view, question_time, profile=False, relative_time=True)
@@ -289,9 +300,12 @@ def _with_recalled(
             '"see picture k" above.',
         }
     )
-    for label, url in pictures:
+    for idx, (label, url) in enumerate(pictures, start=1):
         parts.append({"type": "text", "text": f"\n{label}:"})
-        parts.append({"type": "image_url", "image_url": {"url": url}})
+        image_url: dict[str, Any] = {"url": url}
+        if idx == 1 and view.high_res_top1:
+            image_url["detail"] = "high"
+        parts.append({"type": "image_url", "image_url": image_url})
     parts.append({"type": "text", "text": f"\n\nQuestion: {question}"})
     return parts
 

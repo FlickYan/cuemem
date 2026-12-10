@@ -9,6 +9,7 @@ import json
 import logging
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
@@ -57,7 +58,7 @@ from cuemem.llm.client import LLMClient
 from cuemem.llm.ledger import Ledger
 from cuemem.read.agent import ToolReader
 from cuemem.read.bandit import OnlineGateCalibrator
-from cuemem.read.consistency import deduplicate_hits
+from cuemem.read.consistency import apply_recency_decay, deduplicate_hits, detect_fact_conflicts
 from cuemem.read.controller import (
     DEFAULT_MODEL,
     HYBRID_BAND,
@@ -77,7 +78,7 @@ from cuemem.read.probe import Probe
 from cuemem.read.query import analyze as analyze_query
 from cuemem.read.reader import Reader
 from cuemem.read.rerank import Reranker
-from cuemem.read.rollup import build_aggregation_rollup
+from cuemem.read.rollup import RollupIndex
 from cuemem.store.files import (
     lock_database,
     opening,
@@ -497,6 +498,8 @@ class MemorySystem:
         self.fact_retriever = FactAugmentedRetriever(db, vectors, embedder)
         self.l1 = L1Retriever(db, vectors, embedder, image_embedder=image_embedder)
         self.l2 = L2Retriever(db, vectors, embedder, llm, self.l1, reranker=reranker)
+        # 聚合账本倒排索引按 space_id LRU 缓存（v0.15），以 db.derived_version O(1) 校验失效
+        self._rollup_cache: OrderedDict[str, tuple[tuple[int, ...], RollupIndex]] = OrderedDict()
         self.probe = Probe(db, self.l1)
         self.controller = RuleController()
         # 检索控制器（N7 / N11）：模型文件由 scripts/n7_controller.py（v1）、
@@ -2495,15 +2498,18 @@ class MemorySystem:
         """应用读取侧可选增强（全部默认关闭，不影响冻结评测结果）：
 
         1. `deduplicate_excerpts`（v0.13）：合并跨会话精确/近重复召回片段并清理孤立图片；
-        2. `aggregation_rollup`（v0.12）：聚合计数/求和/列举题附带全空间去重结构化账本；
-        3. `adaptive_high_res`（v0.12）：视觉细节/读字/计数题将 Top-1 附图提至高分辨率。
+        2. `annotate_conflicts`（v0.14）：检测未对账单值/正反极性当前事实冲突并标注；
+        3. `recency_half_life_days`（v0.14）：非历史/非指定时间区间查询的指数时间新近性温和重排；
+        4. `aggregation_rollup`（v0.12）：聚合计数/求和/列举题附带全空间去重结构化账本；
+        5. `adaptive_high_res`（v0.12）：视觉细节/读字/计数题将 Top-1 附图提至高分辨率。
         """
         ret = self.settings.retrieval
-        if (
-            not ret.deduplicate_excerpts
-            and not ret.aggregation_rollup
-            and not ret.adaptive_high_res
-        ):
+        needs_query = (
+            ret.aggregation_rollup
+            or ret.adaptive_high_res
+            or ret.recency_half_life_days is not None
+        )
+        if not ret.deduplicate_excerpts and not ret.annotate_conflicts and not needs_query:
             return
         if ret.deduplicate_excerpts and len(view.rounds) > 1:
             deduped, removed = deduplicate_hits(view.rounds)
@@ -2514,17 +2520,40 @@ class MemorySystem:
                     view.media = {k: v for k, v in view.media.items() if k in kept_media}
                 if view.attach:
                     view.attach = [m for m in view.attach if m in kept_media]
-        if not ret.aggregation_rollup and not ret.adaptive_high_res:
+        if ret.annotate_conflicts and view.facts:
+            view.conflicts = detect_fact_conflicts(view.facts)
+        if not needs_query:
             return
         q = analyze_query(question, when)
+        if (
+            ret.recency_half_life_days is not None
+            and len(view.rounds) > 1
+            and q.time_range is None
+            and not q.wants_first
+            and not q.wants_history
+        ):
+            view.rounds = apply_recency_decay(view.rounds, when, ret.recency_half_life_days)
         if ret.aggregation_rollup and q.aggregation:
-            all_facts = self.db.get_facts(space_id)
-            view.rollup = build_aggregation_rollup(
-                all_facts, q, seed_facts=view.facts, hidden=hidden
+            view.rollup = self._rollup_index(space_id).query(
+                q, seed_facts=view.facts, hidden=hidden
             )
         if ret.adaptive_high_res and q.visual_detail and view.attach:
             view.high_res_top1 = True
             view.high_res_max_side = ret.high_res_visual_side
+
+    def _rollup_index(self, space_id: str) -> RollupIndex:
+        """获取空间的结构化聚合倒排索引，按 `derived_version` O(1) 复用，上限 64 个空间。"""
+        version = self.db.derived_version(space_id)
+        cached = self._rollup_cache.get(space_id)
+        if cached is not None and cached[0] == version:
+            self._rollup_cache.move_to_end(space_id)
+            return cached[1]
+        index = RollupIndex(self.db.get_facts(space_id))
+        self._rollup_cache[space_id] = (version, index)
+        self._rollup_cache.move_to_end(space_id)
+        while len(self._rollup_cache) > 64:
+            self._rollup_cache.popitem(last=False)
+        return index
 
     def expired_ids(self, space_id: str, now: datetime) -> frozenset[str]:
         """已经过期的检索单元、事实与图片的 ID（见 expiry.expired_ids）。"""
@@ -2547,14 +2576,17 @@ class MemorySystem:
         if rollup is not None:
             kept_entries = tuple(e for e in rollup.entries if e.fact.id not in gone)
             rollup = replace(rollup, entries=kept_entries) if kept_entries else None
+        kept_facts = [fh for fh in view.facts if fh.fact.id not in gone]
+        conflicts = detect_fact_conflicts(kept_facts) if view.conflicts else []
         view = replace(
             view,
             rounds=[h for h in view.rounds if h.unit.id not in gone],
-            facts=[fh for fh in view.facts if fh.fact.id not in gone],
+            facts=kept_facts,
             core=self.visible_core(space_id, view.core, now),
             media=media,
             attach=[mid for mid in view.attach if mid in media],
             rollup=rollup,
+            conflicts=conflicts,
         )
         return replace(recall, view=view)
 

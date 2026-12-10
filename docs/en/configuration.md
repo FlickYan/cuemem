@@ -200,6 +200,8 @@ Retrieval sizes and the controller.
 | `high_res_visual_side` | `1536` | Longest-edge pixel cap (`768`–`4096`) for the Top-1 re-perception image when `adaptive_high_res` is enabled |
 | `bandit_state_path` | `null` | Optional JSON file path for atomic persistence of online Bandit calibration state (`null` keeps state in memory only) |
 | `deduplicate_excerpts` | `false` | Deduplicate exact and near-duplicate conversation excerpts across sessions at read time to save context budget |
+| `annotate_conflicts` | `false` | Detect unresolved single-value and polarity conflicts among current facts at read time and annotate context, MCP listings, and proxy headers |
+| `recency_half_life_days` | `null` | Optional exponential recency decay half-life in days (`> 0`); gently prefers newer excerpts on non-historical queries without explicit time ranges (`null` disables) |
 
 ### `consolidation`
 

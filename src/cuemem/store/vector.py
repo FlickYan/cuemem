@@ -174,6 +174,7 @@ class VectorStore:
             name = self.collection_name(space_id)
             with self._batched(name):
                 self._client.upsert(name, points=points)
+            self._touch_mask(name)
 
     def search_dense(
         self,
@@ -237,6 +238,7 @@ class VectorStore:
                     name,
                     points_selector=models.PointIdsList(points=[point_uuid(u) for u in unit_ids]),
                 )
+            self._touch_mask(name)
 
     def set_payload(self, space_id: str, unit_ids: Sequence[str], payload: dict[str, Any]) -> None:
         """更新若干点的 payload，例如事实被取代后把 current 改为 False，供过滤检索使用。"""
@@ -250,6 +252,7 @@ class VectorStore:
                 self._client.set_payload(
                     name, payload=payload, points=[point_uuid(u) for u in unit_ids]
                 )
+            self._touch_mask(name)
 
     # ---------- 图片向量（N6）：每个空间另建一个集合，维度与文本向量不同 ----------
 
@@ -381,6 +384,15 @@ class VectorStore:
             _fast_mask, collection, upstream
         )
         collection._cuemem_fast_mask = True
+
+    def _touch_mask(self, name: str) -> None:
+        """集合写入/删除/改 payload 后递增掩码代数，使 `_fast_mask` 的按 kind 缓存立刻失效。"""
+        if self.remote:
+            return
+        local = getattr(self._client, "_client", None)
+        collection = getattr(local, "collections", {}).get(name) if local is not None else None
+        if collection is not None:
+            collection._cuemem_mask_gen = getattr(collection, "_cuemem_mask_gen", 0) + 1
 
     def check_room(self, space_id: str, *, images: bool = False) -> None:
         """这个空间的文字集合还没有、又没有余量建时 VectorStoreFullError（见 _room_for）；记忆代理
@@ -710,13 +722,39 @@ def _fast_mask(
             return upstream(payload_filter, vector_name)
         wanted, hidden = parsed
     validate_filter(payload_filter)
+    payload_len = len(collection.payload)
     if wanted is None:
-        mask = np.ones(len(collection.payload), dtype=bool)
+        mask = np.ones(payload_len, dtype=bool)
     else:
-        kinds = [payload.get("kind") for payload in collection.payload]
-        if not all(isinstance(kind, str) for kind in kinds):
+        gen = getattr(collection, "_cuemem_mask_gen", 0)
+        cache = getattr(collection, "_cuemem_kind_cache", None)
+        if cache is None or cache[0] != gen or cache[1] != payload_len:
+            kinds = [payload.get("kind") for payload in collection.payload]
+            if not all(isinstance(kind, str) for kind in kinds):
+                collection._cuemem_kind_cache = (gen, payload_len, False, {})
+                return upstream(payload_filter, vector_name)
+            by_kind: dict[str, Any] = {}
+            for kind_name in set(kinds):
+                by_kind[kind_name] = np.fromiter(
+                    (k == kind_name for k in kinds), dtype=bool, count=payload_len
+                )
+            cache = (gen, payload_len, True, by_kind)
+            collection._cuemem_kind_cache = cache
+        elif not cache[2]:
             return upstream(payload_filter, vector_name)
-        mask = np.fromiter((kind in wanted for kind in kinds), dtype=bool, count=len(kinds))
+        by_kind = cache[3]
+        if not wanted:
+            mask = np.zeros(payload_len, dtype=bool)
+        elif len(wanted) == 1:
+            only = next(iter(wanted))
+            found = by_kind.get(only)
+            mask = found.copy() if found is not None else np.zeros(payload_len, dtype=bool)
+        else:
+            mask = np.zeros(payload_len, dtype=bool)
+            for kind_name in wanted:
+                found = by_kind.get(kind_name)
+                if found is not None:
+                    mask |= found
     for point in hidden:
         index = collection.ids.get(point)
         if index is not None:

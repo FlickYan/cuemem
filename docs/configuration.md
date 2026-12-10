@@ -200,6 +200,8 @@ API Key 不属于配置：它们放在环境变量或数据目录的 `.env` 里�
 | `high_res_visual_side` | `1536` | 开启 `adaptive_high_res` 时 Top-1 原图的最长边像素上限（`768`–`4096`） |
 | `bandit_state_path` | `null` | 在线 Bandit 校准状态的 JSON 持久化路径（`null` 表示仅内存保存） |
 | `deduplicate_excerpts` | `false` | 读取侧合并跨会话精确/近重复召回对话片段，避免重复内容挤占上下文预算 |
+| `annotate_conflicts` | `false` | 读取侧检测未对账的单值与正反极性当前事实冲突，并在上下文、MCP 清单与 Proxy 响应头中标注 |
+| `recency_half_life_days` | `null` | 指数时间新近性衰减半衰期（天，须 `> 0`）；仅在非历史、无明确时间区间的查询上温和优先近期对话（`null` 表示关闭） |
 
 ### `consolidation`
 
