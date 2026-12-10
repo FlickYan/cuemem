@@ -23,9 +23,10 @@ from __future__ import annotations
 
 import math
 import re
+import threading
 import time
-from collections import defaultdict
-from collections.abc import Collection
+from collections import OrderedDict, defaultdict
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -108,6 +109,77 @@ _WORD = re.compile(r"[A-Za-z0-9']+|[一-鿿]")
 TOP_ROUNDS = 10  # 看前 10 轮的会话分散度与时间跨度
 NEAR_FACT = 0.05  # 与 top-1 事实的相似度差在这个范围内算"接近"
 SCORE_KINDS = ("round", "fact", "summary")
+_PROBE_CACHE_MAX = 128
+_WORD_RUN = re.compile(r"\w+")
+_SINGLE_WORD = re.compile(r"^\w+$")
+_LEADING_WORD = re.compile(r"^\w+")
+_SKIP_ENTITY_KEYS = frozenset({"user", "the user", "用户"})
+
+
+class _ProbeEntityIndex:
+    """探针实体点名倒排索引（v0.16）：按 `derived_version` 缓存，O(|问题词数|) 精确计数。
+
+    将规范化后的别名拆成三桶：
+    - `single_word`: 纯 `\\w+` 单语素名，直接按问题 `\\w+` 词集合 O(1) 查表，零正则开销；
+    - `by_first_word`: 含空格/符号但以 `\\w` 开头的复合名，仅当首词出现在问题里时再做词边界校验；
+    - `fallback`: 以非 `\\w` 字符开头（如 `"(ok)"`）的极少数别名，先子串过滤再词边界校验。
+    计数与逐个别名运行 `(?<!\\w){escape(key)}(?!\\w)` 数学上完全一致。
+    """
+
+    def __init__(self, entities: Sequence[tuple[str, list[str]]]) -> None:
+        single: dict[str, list[int]] = defaultdict(list)
+        multi: dict[str, list[tuple[str, int]]] = defaultdict(list)
+        fallback: list[tuple[str, int]] = []
+        for idx, (name, aliases) in enumerate(entities):
+            seen: set[str] = set()
+            for raw in (name, *aliases):
+                key = raw.strip().lower()
+                if len(key) < 3 or key in _SKIP_ENTITY_KEYS or key in seen:
+                    continue
+                seen.add(key)
+                if _SINGLE_WORD.match(key):
+                    single[key].append(idx)
+                else:
+                    lead = _LEADING_WORD.match(key)
+                    if lead is not None:
+                        multi[lead.group(0)].append((key, idx))
+                    else:
+                        fallback.append((key, idx))
+        self.single_word: dict[str, tuple[int, ...]] = {k: tuple(v) for k, v in single.items()}
+        self.by_first_word: dict[str, tuple[tuple[str, int], ...]] = {
+            k: tuple(v) for k, v in multi.items()
+        }
+        self.fallback: tuple[tuple[str, int], ...] = tuple(fallback)
+
+    def count_hits(self, question: str) -> int:
+        if not self.single_word and not self.by_first_word and not self.fallback:
+            return 0
+        lowered = question.lower()
+        matched: set[int] = set()
+        tokens = set(_WORD_RUN.findall(lowered))
+        single = self.single_word
+        multi = self.by_first_word
+        for tok in tokens:
+            hits = single.get(tok)
+            if hits is not None:
+                matched.update(hits)
+            candidates = multi.get(tok)
+            if candidates is not None:
+                for key, idx in candidates:
+                    if (
+                        idx not in matched
+                        and key in lowered
+                        and re.search(rf"(?<!\w){re.escape(key)}(?!\w)", lowered)
+                    ):
+                        matched.add(idx)
+        for key, idx in self.fallback:
+            if (
+                idx not in matched
+                and key in lowered
+                and re.search(rf"(?<!\w){re.escape(key)}(?!\w)", lowered)
+            ):
+                matched.add(idx)
+        return len(matched)
 
 
 def scene_reference(question: str) -> bool:
@@ -177,6 +249,13 @@ class Probe:
     def __init__(self, db: MemoryDB, l1: L1Retriever) -> None:
         self.db = db
         self.l1 = l1
+        self._lock = threading.Lock()
+        self._entity_cache: OrderedDict[str, tuple[tuple[int, ...], _ProbeEntityIndex]] = (
+            OrderedDict()
+        )
+        self._stats_cache: OrderedDict[str, tuple[tuple[int, ...], dict[str, float]]] = (
+            OrderedDict()
+        )
 
     def run(
         self,
@@ -208,8 +287,23 @@ class Probe:
         return ProbeResult(features, cands, (time.perf_counter() - started) * 1000)
 
     def memory(self, space_id: str) -> dict[str, float]:
+        version_fn = getattr(self.db, "space_version", None)
+        version = version_fn(space_id) if callable(version_fn) else None
+        if version is not None:
+            with self._lock:
+                cached = self._stats_cache.get(space_id)
+                if cached is not None and cached[0] == version:
+                    self._stats_cache.move_to_end(space_id)
+                    return dict(cached[1])
         stats = self.db.space_stats(space_id)
-        return {f"m_{name}": math.log1p(count) for name, count in stats.items()}
+        out = {f"m_{name}": math.log1p(count) for name, count in stats.items()}
+        if version is not None:
+            with self._lock:
+                self._stats_cache[space_id] = (version, out)
+                self._stats_cache.move_to_end(space_id)
+                while len(self._stats_cache) > _PROBE_CACHE_MAX:
+                    self._stats_cache.popitem(last=False)
+        return dict(out)
 
     def feedback(
         self, space_id: str, question: str, question_time: datetime, cands: L1Candidates
@@ -269,23 +363,31 @@ class Probe:
         features["p_entities"] = math.log1p(self._entity_hits(space_id, question))
         return features
 
+    def _entity_index(self, space_id: str) -> _ProbeEntityIndex:
+        version_fn = getattr(self.db, "derived_version", None)
+        version = version_fn(space_id) if callable(version_fn) else None
+        if version is not None:
+            with self._lock:
+                cached = self._entity_cache.get(space_id)
+                if cached is not None and cached[0] == version:
+                    self._entity_cache.move_to_end(space_id)
+                    return cached[1]
+        index = _ProbeEntityIndex(self.db.entity_names(space_id))
+        if version is not None:
+            with self._lock:
+                self._entity_cache[space_id] = (version, index)
+                self._entity_cache.move_to_end(space_id)
+                while len(self._entity_cache) > _PROBE_CACHE_MAX:
+                    self._entity_cache.popitem(last=False)
+        return index
+
     def _entity_hits(self, space_id: str, question: str) -> int:
         """问题里点名了多少个记忆中的实体（名字或别名，按词边界匹配；不算用户本人）。
 
-        先按子串筛掉不出现的名字（词边界匹配一定是子串，计数不变）：每个名字一个正则，名字与
-        别名超过 re 的缓存（512 个）之后每次读取都要全部重新编译，1.2k 个实体约 100 毫秒。
+        v0.16：按 `derived_version` 缓存倒排实体索引，单语素名 O(1) 哈希匹配，复合名按首词分桶，
+        结果与逐个名字跑正则完全一致。
         """
-        lowered = question.lower()
-        count = 0
-        for name, aliases in self.db.entity_names(space_id):
-            for raw in [name, *aliases]:
-                key = raw.strip().lower()
-                if len(key) < 3 or key in ("user", "the user", "用户"):
-                    continue
-                if key in lowered and re.search(rf"(?<!\w){re.escape(key)}(?!\w)", lowered):
-                    count += 1
-                    break
-        return count
+        return self._entity_index(space_id).count_hits(question)
 
 
 def _score_stats(prefix: str, hits: list[tuple[str, float]]) -> dict[str, float]:

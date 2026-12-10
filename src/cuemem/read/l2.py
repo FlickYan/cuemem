@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import threading
 import time
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -50,6 +50,7 @@ If something is missing, say what in "missing" (one short sentence) and write up
 
 CHECK_ROUND_CHARS = 700  # 充分性检查只看每轮的开头，控制成本
 MAX_FOLLOWUP_QUERIES = 3
+_GRAPH_CACHE_MAX = 32  # 多租户场景下限制缓存的记忆图数量
 
 
 @dataclass(frozen=True)
@@ -194,8 +195,11 @@ class L2Retriever:
         self.planner = QueryPlanner(llm)
         self.checker = SufficiencyChecker(llm)
         self.reranker = reranker
-        # 记忆图按空间缓存；事实、实体或轮的数量变化（写入、巩固、遗忘之后）时重建
-        self._graphs: dict[tuple[str, GraphConfig], tuple[tuple[int, int, int], MemoryGraph]] = {}
+        # 记忆图按 (空间, 配置) LRU 缓存（v0.16）：按 db.graph_version(space_id) 在 O(1) 内校验，
+        # 跳过以前每次查询全表反序列化 Pydantic 对象的计数检查，同时捕获就地编辑与对账更新
+        self._graphs: OrderedDict[tuple[str, GraphConfig], tuple[tuple[int, ...], MemoryGraph]] = (
+            OrderedDict()
+        )
         self._lock = threading.Lock()
 
     def search(
@@ -392,19 +396,20 @@ class L2Retriever:
         }
 
     def _graph(self, space_id: str, cfg: GraphConfig) -> MemoryGraph:
-        size = (
-            len(self.db.get_facts(space_id)),
-            len(self.db.get_entities(space_id)),
-            len(self.db.list_units(space_id, kinds=["round"])),
-        )
+        version = self.db.graph_version(space_id)
+        key = (space_id, cfg)
         with self._lock:
-            cached = self._graphs.get((space_id, cfg))
-            if cached is not None and cached[0] == size:
+            cached = self._graphs.get(key)
+            if cached is not None and cached[0] == version:
+                self._graphs.move_to_end(key)
                 return cached[1]
         with span("graph_build"):
             graph = MemoryGraph.build(self.db, self.vectors, space_id, cfg)
         with self._lock:
-            self._graphs[(space_id, cfg)] = (size, graph)
+            self._graphs[key] = (version, graph)
+            self._graphs.move_to_end(key)
+            while len(self._graphs) > _GRAPH_CACHE_MAX:
+                self._graphs.popitem(last=False)
         return graph
 
     def _rerank(

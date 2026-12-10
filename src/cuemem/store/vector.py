@@ -456,13 +456,20 @@ class VectorStore:
             raise _open_failed(self._path, exc, collections) from exc
 
     def dense_vectors(self, space_id: str, unit_ids: Sequence[str]) -> dict[str, FloatArray]:
-        """按记忆单元 ID 取回已存的 dense 向量（L2 的实体图用来给语义相近的事实连边）。"""
+        """按记忆单元 ID 取回已存的 dense 向量（L2 的实体图用来给语义相近的事实连边）。
+
+        本地模式下直接从 LocalCollection 的 NumPy 数组切片读取（跳过逐点构造 Pydantic Record 与
+        `.tolist()` / `np.asarray()` 往返），与 `_fast_kind_mask` 一样在属性对不上或服务端模式时
+        自动退回 `retrieve()`，结果逐位一致。"""
         name = self.collection_name(space_id)
         if not unit_ids:
             return {}
         with self._lock:
             if not self._client.collection_exists(name):
                 return {}
+            fast = self._local_dense_vectors(name, unit_ids)
+            if fast is not None:
+                return fast
             points = self._client.retrieve(
                 name,
                 ids=[point_uuid(u) for u in unit_ids],
@@ -474,6 +481,50 @@ class VectorStore:
             vector = point.vector.get(DENSE) if isinstance(point.vector, dict) else None
             if point.payload and vector is not None:
                 out[str(point.payload["unit_id"])] = np.asarray(vector, dtype=np.float32)
+        return out
+
+    def _local_dense_vectors(
+        self, name: str, unit_ids: Sequence[str]
+    ) -> dict[str, FloatArray] | None:
+        if self.remote:
+            return None
+        local = getattr(self._client, "_client", None)
+        collection = getattr(local, "collections", {}).get(name)
+        if collection is None:
+            return None
+        ids_map = getattr(collection, "ids", None)
+        vectors = getattr(collection, "vectors", None)
+        payload = getattr(collection, "payload", None)
+        deleted = getattr(collection, "deleted", None)
+        deleted_per = getattr(collection, "deleted_per_vector", None)
+        if not (
+            isinstance(ids_map, dict)
+            and isinstance(vectors, dict)
+            and isinstance(payload, list)
+            and isinstance(deleted, np.ndarray)
+            and isinstance(deleted_per, dict)
+        ):
+            return None
+        dense_arr = vectors.get(DENSE)
+        del_dense = deleted_per.get(DENSE)
+        if not isinstance(dense_arr, np.ndarray) or not isinstance(del_dense, np.ndarray):
+            return None
+        out: dict[str, FloatArray] = {}
+        n_del = int(deleted.shape[0])
+        n_vec = int(dense_arr.shape[0])
+        n_pay = len(payload)
+        for uid in unit_ids:
+            idx = ids_map.get(point_uuid(uid))
+            if idx is None or idx >= n_del or idx >= n_vec or idx >= n_pay:
+                continue
+            if deleted[idx] or del_dense[idx]:
+                continue
+            item_payload = payload[idx]
+            if not item_payload or "unit_id" not in item_payload:
+                continue
+            out[str(item_payload["unit_id"])] = np.array(
+                dense_arr[idx], dtype=np.float32, copy=True
+            )
         return out
 
     def unit_ids(self, space_id: str, *, kinds: Sequence[str] | None = None) -> list[str]:

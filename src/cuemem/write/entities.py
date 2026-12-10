@@ -93,6 +93,13 @@ class EntityState:
     # 名字的两个键（name_keys）→ 实体 ID：alias_index 命中的实体名字其实不同时（'Möller' 命中
     # 'Müller'）按它找
     strict_index: dict[tuple[str, str], str] = field(default_factory=dict)
+    # 连续向量矩阵缓存（v0.16）：按几何扩容维护实体描述向量与按类型兼容索引，
+    # 避免每次 _similar 重复 np.vstack 与扫描全部实体类型
+    _vec_buf: FloatArray | None = field(default=None, repr=False, compare=False)
+    _vec_ids: list[str] = field(default_factory=list, repr=False, compare=False)
+    _vec_types: list[str] = field(default_factory=list, repr=False, compare=False)
+    _vec_pos: dict[str, int] = field(default_factory=dict, repr=False, compare=False)
+    _compat_cache: dict[str, np.ndarray] = field(default_factory=dict, repr=False, compare=False)
 
     def add(self, entity: Entity, vector: FloatArray | None) -> None:
         self.entities[entity.id] = entity
@@ -103,6 +110,67 @@ class EntityState:
                 self.strict_index.setdefault((key, strict_key(name)), entity.id)
         if vector is not None:
             self.vectors[entity.id] = vector
+            self._put_vector(entity.id, entity.type, vector)
+        elif entity.id in self._vec_pos:
+            pos = self._vec_pos[entity.id]
+            if self._vec_types[pos] != entity.type:
+                self._vec_types[pos] = entity.type
+                self._compat_cache.clear()
+
+    def _put_vector(self, entity_id: str, etype: str, vector: FloatArray) -> None:
+        pos = self._vec_pos.get(entity_id)
+        if pos is not None and self._vec_buf is not None:
+            self._vec_buf[pos] = vector
+            if self._vec_types[pos] != etype:
+                self._vec_types[pos] = etype
+                self._compat_cache.clear()
+            return
+        dim = int(vector.shape[0])
+        count = len(self._vec_ids)
+        if self._vec_buf is None or self._vec_buf.shape[1] != dim:
+            cap = max(32, count * 2)
+            self._vec_buf = np.empty((cap, dim), dtype=vector.dtype)
+            self._vec_ids.clear()
+            self._vec_types.clear()
+            self._vec_pos.clear()
+            count = 0
+        elif count >= self._vec_buf.shape[0]:
+            grown = np.empty((self._vec_buf.shape[0] * 2, dim), dtype=self._vec_buf.dtype)
+            grown[:count] = self._vec_buf[:count]
+            self._vec_buf = grown
+        self._vec_buf[count] = vector
+        self._vec_pos[entity_id] = count
+        self._vec_ids.append(entity_id)
+        self._vec_types.append(etype)
+        self._compat_cache.clear()
+
+    def vector_matrix(self) -> tuple[list[str], FloatArray | None]:
+        """返回与 `self.vectors` 同步的 `(ids, matrix)`；若外部直接改写了 `vectors`，按需重建。"""
+        count = len(self._vec_ids)
+        if self._vec_buf is not None and count == len(self.vectors):
+            return self._vec_ids, self._vec_buf[:count]
+        self._vec_buf = None
+        self._vec_ids.clear()
+        self._vec_types.clear()
+        self._vec_pos.clear()
+        self._compat_cache.clear()
+        for eid, entity in self.entities.items():
+            vec = self.vectors.get(eid)
+            if vec is not None:
+                self._put_vector(eid, entity.type, vec)
+        if self._vec_buf is None or not self._vec_ids:
+            return [], None
+        return self._vec_ids, self._vec_buf[: len(self._vec_ids)]
+
+    def compatible_indices(self, etype: str) -> np.ndarray:
+        cached = self._compat_cache.get(etype)
+        if cached is None:
+            cached = np.fromiter(
+                (i for i, t in enumerate(self._vec_types) if t == etype or t == "other"),
+                dtype=np.intp,
+            )
+            self._compat_cache[etype] = cached
+        return cached
 
     def lookup(self, name: str) -> str | None:
         key = normalize_name(name)
@@ -230,7 +298,9 @@ class EntityResolver:
                 report.linked_exact += 1
                 continue
             vector = vectors.get(descriptor(mention))
-            candidates = self._similar(state, mention.type, vector)
+            candidates = self._similar(
+                state, mention.type, vector, min_score=self.gray_threshold, limit=3
+            )
             if candidates and candidates[0][1] >= self.merge_threshold:
                 self._link(state, candidates[0][0], mention, ts, report)
                 report.linked_vector += 1
@@ -275,21 +345,47 @@ class EntityResolver:
     # ---------- 内部实现 ----------
 
     def _similar(
-        self, state: EntityState, etype: EntityType, vector: FloatArray | None
+        self,
+        state: EntityState,
+        etype: EntityType,
+        vector: FloatArray | None,
+        *,
+        min_score: float | None = None,
+        limit: int | None = None,
     ) -> list[tuple[str, float]]:
-        if vector is None:
+        if vector is None or not state.vectors:
             return []
-        ids = [
-            eid
-            for eid, entity in state.entities.items()
-            if eid in state.vectors and _compatible(entity.type, etype)
-        ]
-        if not ids:
+        ids, matrix = state.vector_matrix()
+        if matrix is None:
             return []
-        matrix = np.vstack([state.vectors[eid] for eid in ids])
         sims = matrix @ vector
-        order = np.argsort(-sims)
-        return [(ids[i], float(sims[i])) for i in order]
+        if etype == "other":
+            idx_arr: np.ndarray | None = None
+            sub_sims = sims
+        else:
+            idx_arr = state.compatible_indices(etype)
+            if idx_arr.size == 0:
+                return []
+            sub_sims = sims[idx_arr]
+        if min_score is not None:
+            above = np.flatnonzero(sub_sims >= min_score)
+            if above.size == 0:
+                return []
+            vals = sub_sims[above]
+            if limit is not None and above.size > limit:
+                top = np.argpartition(-vals, limit - 1)[:limit]
+                above = above[top]
+                vals = vals[top]
+            order = np.argsort(-vals)
+            if idx_arr is None:
+                return [(ids[int(above[int(j)])], float(vals[int(j)])) for j in order]
+            return [(ids[int(idx_arr[int(above[int(j)])])], float(vals[int(j)])) for j in order]
+        order = np.argsort(-sub_sims)
+        if limit is not None:
+            order = order[:limit]
+        if idx_arr is None:
+            return [(ids[int(i)], float(sub_sims[int(i)])) for i in order]
+        return [(ids[int(idx_arr[int(j)])], float(sub_sims[int(j)])) for j in order]
 
     def _link(
         self,

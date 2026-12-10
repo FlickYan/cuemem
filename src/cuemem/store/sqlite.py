@@ -15,6 +15,7 @@ import json
 import logging
 import sqlite3
 import threading
+from collections import OrderedDict
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import datetime, timedelta
@@ -269,13 +270,15 @@ class MemoryDB:
         self._conn = sqlite3.connect(str(path) if path else ":memory:", check_same_thread=False)
         self._lock = threading.RLock()
         self._depth = 0  # 嵌套的 transaction() 层数（只在持有 _lock 时读写）
-        # 本连接的写入计数（只在持有 _lock 时读写），见 derived/units/turns_version
+        # 本连接的写入计数（只在持有 _lock 时读写），见 derived/units/turns/space_version
         self._derived: dict[str, int] = {}  # 空间 → 事实、实体与实体检索单元改过几次
         self._units: dict[str, int] = {}  # 空间 → 任意记忆单元表（units）改过几次
+        self._raw_meta: dict[str, int] = {}  # 空间 → sessions / turns / turn_meta / media 改过几次
         self._turn_epochs: dict[str, int] = {}  # 空间 → 删过几次发言（遗忘、删除空间）
         self._turn_writes: dict[tuple[str, str], int] = {}  # （空间，会话）→ 写过几次发言
         self._turn_generation = 0  # _turn_writes 清空过几次（见 _count_turn_writes）
         self._rollbacks = 0  # 回滚过的事务与保存点
+        self._expiry_cache: OrderedDict[str, Any] = OrderedDict()  # expiry.expired_ids 按空间缓存
         with self._lock:
             try:
                 # 先读版本，再切 WAL（切换就会写文件头）、建表、补列：更新的 CueMem 写的库原样不动。
@@ -366,6 +369,33 @@ class MemoryDB:
         with self._lock:
             return (self._units.get(space_id, 0), self._rollbacks, self._data_version())
 
+    def graph_version(self, space_id: str) -> tuple[int, ...]:
+        """记忆图（事实、实体与轮）的组合版本（v0.16）：一次加锁与一次 PRAGMA data_version。
+
+        L2Retriever._graph 据此在 O(1) 内校验缓存，同时捕获就地更新/对账/删除，取代以前每次
+        读取都要全表反序列化 Pydantic 对象的计数比较。"""
+        with self._lock:
+            return (
+                self._derived.get(space_id, 0),
+                self._units.get(space_id, 0),
+                self._rollbacks,
+                self._data_version(),
+            )
+
+    def space_version(self, space_id: str) -> tuple[int, ...]:
+        """这个空间全部原始层 + 派生层 + 附加信息的组合版本（v0.16）。
+
+        覆盖 sessions、turns、turn_meta、media、units、facts、entities 的所有增删改，
+        以及事务回滚与跨进程提交；Probe.memory（space_stats）与 expiry.expired_ids 共用。"""
+        with self._lock:
+            return (
+                self._derived.get(space_id, 0),
+                self._units.get(space_id, 0),
+                self._raw_meta.get(space_id, 0),
+                self._rollbacks,
+                self._data_version(),
+            )
+
     def turns_version(self, space_id: str, session_id: str) -> tuple[int, ...]:
         """这个会话的发言的版本：两次读到的相同，期间这个会话的发言就没有变过（巩固据此不用
         每次都重算全部会话的内容指纹，见 Consolidator.enqueue）。发言只会追加（add_turns）或
@@ -410,6 +440,10 @@ class MemoryDB:
     def _bump_units(self, space_ids: Iterable[str]) -> None:
         for space_id in set(space_ids):
             self._units[space_id] = self._units.get(space_id, 0) + 1
+
+    def _bump_raw_meta(self, space_ids: Iterable[str]) -> None:
+        for space_id in set(space_ids):
+            self._raw_meta[space_id] = self._raw_meta.get(space_id, 0) + 1
 
     # ---------- 元信息 ----------
 
@@ -462,6 +496,7 @@ class MemoryDB:
                 "INSERT OR IGNORE INTO sessions (space_id, id, started_at) VALUES (?, ?, ?)",
                 (space_id, session_id, started_at.isoformat()),
             )
+            self._bump_raw_meta([space_id])
 
     def get_sessions(self, space_id: str) -> dict[str, datetime]:
         """会话 ID → 开始时间：整个空间的会话（2 万个会话约 30 毫秒）。只问有没有会话、或者
@@ -609,6 +644,8 @@ class MemoryDB:
             self._turn_generation += 1
         for key in {(t.space_id, t.session_id) for t in turns}:
             self._turn_writes[key] = self._turn_writes.get(key, 0) + 1
+        if turns:
+            self._bump_raw_meta(t.space_id for t in turns)
 
     def get_turn_meta(
         self, space_id: str, turn_ids: Sequence[str] | None = None
@@ -775,6 +812,7 @@ class MemoryDB:
             return 0
         with self.transaction() as conn:
             self._turn_epochs[space_id] = self._turn_epochs.get(space_id, 0) + 1
+            self._bump_raw_meta([space_id])
             deleted = 0
             for start in range(0, len(turn_ids), 500):
                 chunk = list(turn_ids[start : start + 500])
@@ -1107,6 +1145,8 @@ class MemoryDB:
                 f"INSERT OR IGNORE INTO media ({_MEDIA_COLUMNS}) VALUES ({', '.join('?' * 13)})",
                 rows,
             )
+            if items:
+                self._bump_raw_meta(m.space_id for m in items)
             return max(cursor.rowcount, 0)
 
     def get_media(
@@ -1384,6 +1424,36 @@ class MemoryDB:
                 (space_id,),
             ).fetchall()
         return [(r[0], json.loads(r[1])) for r in fetched]
+
+    def graph_rows(
+        self, space_id: str
+    ) -> tuple[
+        list[tuple[str, str, list[str], list[str]]],
+        list[tuple[str, str, list[str]]],
+        list[tuple[str, str, list[str]]],
+    ]:
+        """MemoryGraph.build 专用的轻量三表快照（v0.16）：一次加锁读取事实、实体与轮的关键列，
+        顺序与 get_facts / get_entities / list_units(kinds=['round']) 完全一致，跳过全部
+        Pydantic 模型构造与时间戳解析。"""
+        with self._lock:
+            fact_rows = self._conn.execute(
+                "SELECT id, subject_id, entity_ids, source_turn_ids FROM facts"
+                " WHERE space_id = ? ORDER BY recorded_at, id",
+                (space_id,),
+            ).fetchall()
+            entity_rows = self._conn.execute(
+                "SELECT id, name, aliases FROM entities WHERE space_id = ? ORDER BY first_seen, id",
+                (space_id,),
+            ).fetchall()
+            round_rows = self._conn.execute(
+                "SELECT id, text, source_turn_ids FROM units"
+                " WHERE space_id = ? AND kind = 'round' ORDER BY ts, id",
+                (space_id,),
+            ).fetchall()
+        facts = [(r[0], r[1], json.loads(r[2]), json.loads(r[3])) for r in fact_rows]
+        entities = [(r[0], r[1], json.loads(r[2])) for r in entity_rows]
+        rounds = [(r[0], r[1], json.loads(r[2])) for r in round_rows]
+        return facts, entities, rounds
 
     def get_episodes(self, space_id: str) -> list[Episode]:
         with self._lock:
@@ -1745,6 +1815,7 @@ class MemoryDB:
         with self.transaction() as conn:
             self._bump([space_id])
             self._bump_units([space_id])
+            self._bump_raw_meta([space_id])
             self._turn_epochs[space_id] = self._turn_epochs.get(space_id, 0) + 1
             raw = ("units", "turns", "sessions", "media", "provenance", "turn_meta", "add_keys")
             for table in (*raw, *DERIVED_TABLES):
