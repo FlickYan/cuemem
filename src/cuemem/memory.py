@@ -49,7 +49,7 @@ from cuemem.core.trace import (
 )
 from cuemem.core.types import AskMode, RecallMode
 from cuemem.embed import CachedEmbedder, build_embedder, build_image_embedder
-from cuemem.embed.base import TextEmbedder
+from cuemem.embed.base import FloatArray, SparseVector, TextEmbedder
 from cuemem.embed.multimodal import DashScopeMultimodalEmbedder, ImageEmbedder
 from cuemem.errors import ConsolidationError
 from cuemem.expiry import expired_ids, visible_core
@@ -84,6 +84,7 @@ from cuemem.read.plan import QueryPlan, rule_plan
 from cuemem.read.probe import Probe
 from cuemem.read.query import analyze as analyze_query
 from cuemem.read.reader import Reader
+from cuemem.read.relations import EntityNeighborhood, explore_entity_relations
 from cuemem.read.rerank import Reranker
 from cuemem.read.rollup import RollupIndex
 from cuemem.read.timeline import EntityTimeline, build_entity_timeline
@@ -108,6 +109,7 @@ from cuemem.write.consolidate import (
 )
 from cuemem.write.extract import PIPELINE_VERSION
 from cuemem.write.online import IngestReport, OnlineWriter, media_payload
+from cuemem.write.profile import StructuredProfile, build_structured_profile
 
 logger = logging.getLogger(__name__)
 
@@ -2394,6 +2396,64 @@ class MemorySystem:
             _record_profile(out.view.core)  # 去掉过期的几行之后：记下的是交给模型的画像
             return out
 
+    def retrieve_many(
+        self,
+        space_id: str,
+        questions: Sequence[str],
+        *,
+        question_time: datetime | None = None,
+        mode: RecallMode = "auto",
+        router: Router = "learned",
+        lam: float | None = None,
+        k: int | None = None,
+        l1: L1Config | None = None,
+        l2: L2Config | None = None,
+        exclude: Collection[str] = (),
+        cache_scope: str | None = None,
+        hide_expired: bool = False,
+    ) -> list[Recall]:
+        """批量多查询召回（v0.18）：在同一次 `reading(space_id)` 锁内完成，一次性把全部
+        不重复查询批量向量化（N 次网络往返降至 1 次），并复用同一次过期记忆集合计算。"""
+        if not questions:
+            return []
+        with self.reading(space_id):
+            now = datetime.now()
+            gone: frozenset[str] = self.expired_ids(space_id, now) if hide_expired else frozenset()
+            precomputed: dict[str, tuple[FloatArray, SparseVector | None]] = {}
+            if mode != "l0":
+                unique_qs = list(dict.fromkeys(questions))
+                batch = self.embedder.embed(unique_qs, "query")
+                for i, q in enumerate(unique_qs):
+                    sp = batch.sparse[i] if batch.sparse is not None else None
+                    precomputed[q] = (batch.dense[i], sp)
+            results: list[Recall] = []
+            for question in questions:
+                dense_vec, sparse_vec = precomputed.get(question, (None, None))
+                with self.retrieval_trace(space_id, question, mode):
+                    recall = self._retrieve(
+                        space_id,
+                        question,
+                        question_time=question_time,
+                        mode=mode,
+                        router=router,
+                        lam=lam,
+                        k=k,
+                        l1=l1,
+                        l2=l2,
+                        exclude=exclude,
+                        hidden=gone,
+                        cache_scope=cache_scope,
+                        candidates=None,
+                        dense_vec=dense_vec,
+                        sparse_vec=sparse_vec,
+                    )
+                    out = self._without(space_id, recall, gone, now) if gone else recall
+                    if hide_expired:
+                        out = replace(out, expired=gone)
+                    _record_profile(out.view.core)
+                    results.append(out)
+            return results
+
     def _retrieve(
         self,
         space_id: str,
@@ -2410,6 +2470,8 @@ class MemorySystem:
         cache_scope: str | None,
         candidates: L1Candidates | None,
         hidden: frozenset[str] = frozenset(),
+        dense_vec: FloatArray | None = None,
+        sparse_vec: SparseVector | None = None,
     ) -> Recall:
         """retrieve 的检索本身（调用方已经持有读、记着 trace）。"""
         when = naive_local(question_time) if question_time is not None else datetime.now()
@@ -2431,6 +2493,8 @@ class MemorySystem:
                 cache_scope,
                 exclude,
                 hidden,
+                dense_vec=dense_vec,
+                sparse_vec=sparse_vec,
             )
             level = decision.level.lower()
             if decision.see:  # 再感知：回答时附上最相关的 3 张原图（N6）
@@ -2448,7 +2512,14 @@ class MemorySystem:
                 result = self.l1.pack(space_id, candidates, cfg)
             else:
                 result = self.l1.search(
-                    space_id, question, when, cfg, exclude=exclude, hidden=hidden
+                    space_id,
+                    question,
+                    when,
+                    cfg,
+                    dense_vec=dense_vec,
+                    sparse_vec=sparse_vec,
+                    exclude=exclude,
+                    hidden=hidden,
                 )
             view = MemoryView(
                 rounds=result.rounds,
@@ -2587,6 +2658,63 @@ class MemorySystem:
         with self.reading(space_id):
             return audit_space_health(self.db, space_id, now=now)
 
+    def related_entities(
+        self,
+        space_id: str,
+        entity: str,
+        *,
+        max_hops: int = 1,
+        current_only: bool = False,
+        limit: int = 20,
+        hide_expired: bool = True,
+        at: datetime | None = None,
+    ) -> EntityNeighborhood:
+        """探索指定实体的 1-hop / 2-hop 关系邻域（v0.18，零 LLM 调用，自动避开过期事实）。"""
+        now = naive_local(at) if at is not None else datetime.now()
+        with self.reading(space_id):
+            hidden = self.expired_ids(space_id, now) if hide_expired else frozenset()
+            return explore_entity_relations(
+                self.db,
+                space_id,
+                entity,
+                max_hops=max_hops,
+                current_only=current_only,
+                limit=limit,
+                hidden_ids=hidden,
+            )
+
+    def structured_profile(
+        self,
+        space_id: str,
+        *,
+        max_chars: int = 2400,
+        min_importance: int = 3,
+        include_dates: bool = True,
+        people_only: bool = False,
+        hide_expired: bool = True,
+        at: datetime | None = None,
+    ) -> StructuredProfile:
+        """构建按语义类别分组的结构化用户画像（v0.18，零 LLM 调用，自动避开过期事实）。"""
+        now = naive_local(at) if at is not None else datetime.now()
+        with self.reading(space_id):
+            hidden = self.expired_ids(space_id, now) if hide_expired else frozenset()
+            facts = self.db.get_facts(space_id, current_only=True)
+            people = (
+                [e for e in self.db.get_entities(space_id) if e.type == "person"]
+                if people_only
+                else ()
+            )
+            return build_structured_profile(
+                space_id,
+                facts,
+                people,
+                max_chars=max_chars,
+                min_importance=min_importance,
+                include_dates=include_dates,
+                hidden_ids=hidden,
+                now=now,
+            )
+
     def _rollup_index(self, space_id: str) -> RollupIndex:
         """获取空间的结构化聚合倒排索引，按 `derived_version` O(1) 复用，上限 64 个空间。"""
         version = self.db.derived_version(space_id)
@@ -2647,6 +2775,9 @@ class MemorySystem:
         cache_scope: str,
         exclude: Collection[str] = (),
         hidden: frozenset[str] = frozenset(),
+        *,
+        dense_vec: FloatArray | None = None,
+        sparse_vec: SparseVector | None = None,
     ) -> tuple[RouteDecision, L1Candidates | None, Router, dict[str, float] | None]:
         """检索控制器选档；学到的控制器先跑探针，选了 L1 时把探针的候选交回去直接打包。
 
@@ -2656,7 +2787,16 @@ class MemorySystem:
             return self.router.decide(question, cache_scope=cache_scope), None, "llm", None
         if router == "rule" or self.learned is None:
             return self.controller.decide(question, when), None, "rule", None
-        probe = self.probe.run(space_id, question, when, cfg, exclude=exclude, hidden=hidden)
+        probe = self.probe.run(
+            space_id,
+            question,
+            when,
+            cfg,
+            dense_vec=dense_vec,
+            sparse_vec=sparse_vec,
+            exclude=exclude,
+            hidden=hidden,
+        )
         has_images = probe.features.get("m_media", 0.0) > 0
         p_none: float | None = None
         asked = False

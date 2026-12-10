@@ -31,6 +31,7 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from cuemem.core.models import Answer
+from cuemem.embed.base import FloatArray, SparseVector
 from cuemem.read.l1 import L1Candidates, L1Config, L1Retriever
 from cuemem.read.query import (
     COMPARE_WORDS,
@@ -264,6 +265,8 @@ class Probe:
         question_time: datetime,
         cfg: L1Config | None = None,
         *,
+        dense_vec: FloatArray | None = None,
+        sparse_vec: SparseVector | None = None,
         exclude: Collection[str] = (),
         hidden: Collection[str] = (),
     ) -> ProbeResult:
@@ -275,6 +278,8 @@ class Probe:
             question,
             question_time,
             cfg or L1Config(),
+            dense_vec=dense_vec,
+            sparse_vec=sparse_vec,
             exclude=exclude,
             hidden=hidden,
             probe=True,

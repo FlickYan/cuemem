@@ -1450,9 +1450,9 @@ class MemoryDB:
                 " WHERE space_id = ? AND kind = 'round' ORDER BY ts, id",
                 (space_id,),
             ).fetchall()
-        facts = [(r[0], r[1], json.loads(r[2]), json.loads(r[3])) for r in fact_rows]
-        entities = [(r[0], r[1], json.loads(r[2])) for r in entity_rows]
-        rounds = [(r[0], r[1], json.loads(r[2])) for r in round_rows]
+        facts = [(r[0], r[1], _json_list(r[2]), _json_list(r[3])) for r in fact_rows]
+        entities = [(r[0], r[1], _json_list(r[2])) for r in entity_rows]
+        rounds = [(r[0], r[1], _json_list(r[2])) for r in round_rows]
         return facts, entities, rounds
 
     def get_episodes(self, space_id: str) -> list[Episode]:
@@ -1463,14 +1463,14 @@ class MemoryDB:
                 (space_id,),
             ).fetchall()
         return [
-            Episode(
+            _make_episode(
                 id=r[0],
                 space_id=r[1],
                 session_id=r[2],
                 start_ts=_dt(r[3]),
                 end_ts=_dt(r[4]),
                 summary=r[5],
-                turn_ids=json.loads(r[6]),
+                turn_ids=_json_list(r[6]),
             )
             for r in fetched
         ]
@@ -1929,7 +1929,16 @@ def stored_entity(entity: Entity) -> Entity:
 def _dt(value: str) -> datetime:
     """读出的时间一律是本机时间、不带时区。写入时已经换算（见 core/models.py），这里照顾之前
     用带时区的时间写进去的行（'...+00:00'）：否则与新写入的行混在一起无法比较。"""
-    return naive_local(datetime.fromisoformat(value))
+    dt = datetime.fromisoformat(value)
+    return dt if dt.tzinfo is None else naive_local(dt)
+
+
+def _json_list(value: str) -> list[str]:
+    return [] if value == "[]" else json.loads(value)
+
+
+def _json_dict(value: str) -> dict[str, Any]:
+    return {} if value == "{}" else json.loads(value)
 
 
 def _turn_order(r: Sequence[Any]) -> tuple[Any, ...]:
@@ -1937,31 +1946,92 @@ def _turn_order(r: Sequence[Any]) -> tuple[Any, ...]:
     return (r[6], r[2], r[3])
 
 
-def _row_to_turn(r: Sequence[Any]) -> Turn:
-    return Turn(
-        id=r[0],
-        space_id=r[1],
-        session_id=r[2],
-        idx=r[3],
-        role=r[4],
-        text=r[5],
-        ts=_dt(r[6]),
-        media_ids=json.loads(r[7]),
-        speaker=r[8],
+_NEW = object.__new__
+_SETATTR = object.__setattr__
+_TURN_FIELDS = frozenset(Turn.model_fields)
+_UNIT_FIELDS = frozenset(MemoryUnit.model_fields)
+_FACT_FIELDS = frozenset(Fact.model_fields)
+_ENTITY_FIELDS = frozenset(Entity.model_fields)
+_MEDIA_FIELDS = frozenset(MediaItem.model_fields)
+_EPISODE_FIELDS = frozenset(Episode.model_fields)
+
+
+def _make_episode(
+    *,
+    id: str,
+    space_id: str,
+    session_id: str,
+    start_ts: datetime,
+    end_ts: datetime,
+    summary: str,
+    turn_ids: list[str],
+) -> Episode:
+    m: Episode = _NEW(Episode)
+    _SETATTR(
+        m,
+        "__dict__",
+        {
+            "id": id,
+            "space_id": space_id,
+            "session_id": session_id,
+            "start_ts": start_ts,
+            "end_ts": end_ts,
+            "summary": summary,
+            "turn_ids": turn_ids,
+        },
     )
+    _SETATTR(m, "__pydantic_fields_set__", set(_EPISODE_FIELDS))
+    _SETATTR(m, "__pydantic_extra__", None)
+    _SETATTR(m, "__pydantic_private__", None)
+    return m
+
+
+def _row_to_turn(r: Sequence[Any]) -> Turn:
+    # 读路径零校验直构（v0.18）：Turn / MemoryUnit / Fact / Entity / MediaItem / Episode 均无
+    # 自定义 validator 且写入时已校验字段类型；直接初始化 __dict__ 比 Pydantic 逐行校验与
+    # 纯 Python model_construct 更快，且与标准构造完全等价。
+    m: Turn = _NEW(Turn)
+    _SETATTR(
+        m,
+        "__dict__",
+        {
+            "id": r[0],
+            "space_id": r[1],
+            "session_id": r[2],
+            "idx": r[3],
+            "role": r[4],
+            "text": r[5],
+            "ts": _dt(r[6]),
+            "media_ids": _json_list(r[7]),
+            "speaker": r[8],
+        },
+    )
+    _SETATTR(m, "__pydantic_fields_set__", set(_TURN_FIELDS))
+    _SETATTR(m, "__pydantic_extra__", None)
+    _SETATTR(m, "__pydantic_private__", None)
+    return m
 
 
 def _row_to_unit(row: Sequence[Any]) -> MemoryUnit:
-    return MemoryUnit(
-        id=row[0],
-        space_id=row[1],
-        kind=row[2],
-        session_id=row[3],
-        text=row[4],
-        ts=_dt(row[5]),
-        source_turn_ids=json.loads(row[6]),
-        meta=json.loads(row[7]),
+    m: MemoryUnit = _NEW(MemoryUnit)
+    _SETATTR(
+        m,
+        "__dict__",
+        {
+            "id": row[0],
+            "space_id": row[1],
+            "kind": row[2],
+            "session_id": row[3],
+            "text": row[4],
+            "ts": _dt(row[5]),
+            "source_turn_ids": _json_list(row[6]),
+            "meta": _json_dict(row[7]),
+        },
     )
+    _SETATTR(m, "__pydantic_fields_set__", set(_UNIT_FIELDS))
+    _SETATTR(m, "__pydantic_extra__", None)
+    _SETATTR(m, "__pydantic_private__", None)
+    return m
 
 
 def _fact_row(f: Fact) -> tuple[Any, ...]:
@@ -1990,28 +2060,37 @@ def _fact_row(f: Fact) -> tuple[Any, ...]:
 
 
 def _row_to_fact(r: Sequence[Any]) -> Fact:
-    return Fact(
-        id=r[0],
-        space_id=r[1],
-        subject_id=r[2],
-        subject=r[3],
-        predicate=r[4],
-        object=r[5],
-        statement=r[6],
-        category=r[7],
-        cardinality=r[8],
-        negated=bool(r[9]),
-        valid_from=r[10],
-        valid_to=r[11],
-        recorded_at=_dt(r[12]),
-        invalidated_at=_dt(r[13]) if r[13] else None,
-        superseded_by=r[14],
-        supersede_reason=r[15],
-        importance=r[16],
-        entity_ids=json.loads(r[17]),
-        session_id=r[18],
-        source_turn_ids=json.loads(r[19]),
+    m: Fact = _NEW(Fact)
+    _SETATTR(
+        m,
+        "__dict__",
+        {
+            "id": r[0],
+            "space_id": r[1],
+            "subject_id": r[2],
+            "subject": r[3],
+            "predicate": r[4],
+            "object": r[5],
+            "statement": r[6],
+            "category": r[7],
+            "cardinality": r[8],
+            "negated": bool(r[9]),
+            "valid_from": r[10],
+            "valid_to": r[11],
+            "recorded_at": _dt(r[12]),
+            "invalidated_at": _dt(r[13]) if r[13] else None,
+            "superseded_by": r[14],
+            "supersede_reason": r[15],
+            "importance": r[16],
+            "entity_ids": _json_list(r[17]),
+            "session_id": r[18],
+            "source_turn_ids": _json_list(r[19]),
+        },
     )
+    _SETATTR(m, "__pydantic_fields_set__", set(_FACT_FIELDS))
+    _SETATTR(m, "__pydantic_extra__", None)
+    _SETATTR(m, "__pydantic_private__", None)
+    return m
 
 
 def _entity_row(e: Entity) -> tuple[Any, ...]:
@@ -2029,32 +2108,50 @@ def _entity_row(e: Entity) -> tuple[Any, ...]:
 
 
 def _row_to_entity(r: Sequence[Any]) -> Entity:
-    return Entity(
-        id=r[0],
-        space_id=r[1],
-        name=r[2],
-        type=r[3],
-        aliases=json.loads(r[4]),
-        description=r[5],
-        first_seen=_dt(r[6]),
-        last_seen=_dt(r[7]),
-        mentions=r[8],
+    m: Entity = _NEW(Entity)
+    _SETATTR(
+        m,
+        "__dict__",
+        {
+            "id": r[0],
+            "space_id": r[1],
+            "name": r[2],
+            "type": r[3],
+            "aliases": _json_list(r[4]),
+            "description": r[5],
+            "first_seen": _dt(r[6]),
+            "last_seen": _dt(r[7]),
+            "mentions": r[8],
+        },
     )
+    _SETATTR(m, "__pydantic_fields_set__", set(_ENTITY_FIELDS))
+    _SETATTR(m, "__pydantic_extra__", None)
+    _SETATTR(m, "__pydantic_private__", None)
+    return m
 
 
 def _row_to_media(r: Sequence[Any]) -> MediaItem:
-    return MediaItem(
-        id=r[0],
-        space_id=r[1],
-        sha256=r[2],
-        path=r[3],
-        caption=r[4],
-        ocr_text=r[5],
-        tags=json.loads(r[6]),
-        entity_ids=json.loads(r[7]),
-        source_turn_id=r[8],
-        ts=_dt(r[9]),
-        caption_iso=r[10],
-        width=r[11],
-        height=r[12],
+    m: MediaItem = _NEW(MediaItem)
+    _SETATTR(
+        m,
+        "__dict__",
+        {
+            "id": r[0],
+            "space_id": r[1],
+            "sha256": r[2],
+            "path": r[3],
+            "caption": r[4],
+            "ocr_text": r[5],
+            "tags": _json_list(r[6]),
+            "entity_ids": _json_list(r[7]),
+            "source_turn_id": r[8],
+            "ts": _dt(r[9]),
+            "caption_iso": r[10],
+            "width": r[11],
+            "height": r[12],
+        },
     )
+    _SETATTR(m, "__pydantic_fields_set__", set(_MEDIA_FIELDS))
+    _SETATTR(m, "__pydantic_extra__", None)
+    _SETATTR(m, "__pydantic_private__", None)
+    return m

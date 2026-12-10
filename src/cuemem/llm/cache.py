@@ -11,6 +11,7 @@ import logging
 import sqlite3
 import threading
 import uuid
+from collections import OrderedDict
 from collections.abc import Collection, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -20,6 +21,17 @@ from typing import Any
 from cuemem.store.files import spare_write
 
 logger = logging.getLogger(__name__)
+_MEM_CACHE_MAX = 2048  # 单进程内存 L1 响应缓存上限，避免重复 SQLite 查询与 JSON 解析
+
+
+def _clone_json(obj: Any) -> Any:
+    """浅层/嵌套 JSON 对象的轻量隔离拷贝，防止调用方修改污染内存 L1 缓存。"""
+    if isinstance(obj, dict):
+        return {k: _clone_json(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_clone_json(v) for v in obj]
+    return obj
+
 
 # 正在记录命中的缓存键（见 ResponseCache.recording）。放在上下文里：巩固在线程池里抽取时复制
 # 调用方的上下文，那些线程里的命中也记得到
@@ -92,6 +104,9 @@ class ResponseCache:
         self._lock = threading.Lock()
         self._locks_dir = path.with_name(path.name + ".holds") if path is not None else None
         self._holds: dict[str, _HoldLock] = {}  # 本对象标记着、还没核对的归属
+        self._deletes = 0
+        self._mem: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._mem_version: tuple[int, int] | None = None
         with self._lock:
             try:
                 self._conn.execute("PRAGMA journal_mode=WAL")
@@ -122,15 +137,43 @@ class ResponseCache:
                 raise
         self._drop_held()
 
+    def _sync_mem_locked(self) -> None:
+        """检查外部进程是否修改/删除了 SQLite 响应缓存；若版本变化则清空内存 L1 缓存。"""
+        if self._path is None:
+            return
+        changed = int(self._conn.execute("PRAGMA data_version").fetchone()[0])
+        ver = (self._deletes, changed)
+        if self._mem_version != ver:
+            self._mem.clear()
+            self._mem_version = ver
+
+    def _mem_put_locked(self, key: str, value: dict[str, Any]) -> None:
+        self._mem[key] = value
+        self._mem.move_to_end(key)
+        while len(self._mem) > _MEM_CACHE_MAX:
+            self._mem.popitem(last=False)
+
     def get(self, key: str) -> dict[str, Any] | None:
         with self._lock:
+            self._sync_mem_locked()
+            cached = self._mem.get(key)
+            if cached is not None:
+                self._mem.move_to_end(key)
+                hits = _HITS.get()
+                if hits is not None:
+                    hits.add(key)
+                return _clone_json(cached)
             row = self._conn.execute(
                 "SELECT response FROM llm_cache WHERE key = ?", (key,)
             ).fetchone()
             hits = _HITS.get()
             if row is not None and hits is not None:
                 hits.add(key)
-        return json.loads(row[0]) if row else None
+            if row is None:
+                return None
+            parsed: dict[str, Any] = json.loads(row[0])
+            self._mem_put_locked(key, _clone_json(parsed))
+            return parsed
 
     @contextmanager
     def recording(self, hits: set[str] | None = None) -> Iterator[set[str]]:
@@ -181,6 +224,8 @@ class ResponseCache:
             self._conn.commit()  # 删条目与去掉标记一起提交：中途退出时标记还在
             lock.release()  # 提交之后才放锁：放了锁，库里就没有它的标记了
             if deleted:
+                self._deletes += 1
+                self._mem.clear()
                 self._checkpoint()
             return deleted
 
@@ -214,6 +259,8 @@ class ResponseCache:
                 dropped += max(cursor.rowcount, 0)
                 self._conn.execute("DELETE FROM llm_cache_held WHERE owner IS ?", (owner,))
             self._conn.commit()
+            self._deletes += 1
+            self._mem.clear()
             self._checkpoint()
         if self._locks_dir is not None:
             for owner in gone:  # 崩溃留下的锁文件
@@ -246,6 +293,8 @@ class ResponseCache:
                 self.failing = True
             else:
                 self.failing = False
+                self._sync_mem_locked()
+                self._mem_put_locked(key, _clone_json(response))
 
     def delete_scope(self, scope: str) -> int:
         """删除某个记忆空间产生的全部缓存条目：回复里可能含有被遗忘的个人信息。
@@ -257,6 +306,8 @@ class ResponseCache:
             self._conn.commit()
             deleted = max(cursor.rowcount, 0)
             if deleted:
+                self._deletes += 1
+                self._mem.clear()
                 self._checkpoint()
             return deleted
 
@@ -280,6 +331,7 @@ class ResponseCache:
             for lock in self._holds.values():
                 lock.release()
             self._holds.clear()
+            self._mem.clear()
             self._conn.close()
 
     def _checkpoint(self) -> None:

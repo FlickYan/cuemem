@@ -157,11 +157,20 @@ class L1Retriever:
         question_time: datetime,
         cfg: L1Config,
         *,
+        dense_vec: FloatArray | None = None,
+        sparse_vec: SparseVector | None = None,
         exclude: Collection[str] = (),
         hidden: Collection[str] = (),
     ) -> L1Result:
         cands = self.candidates(
-            space_id, question, question_time, cfg, exclude=exclude, hidden=hidden
+            space_id,
+            question,
+            question_time,
+            cfg,
+            dense_vec=dense_vec,
+            sparse_vec=sparse_vec,
+            exclude=exclude,
+            hidden=hidden,
         )
         return self.pack(space_id, cands, cfg)
 
@@ -208,6 +217,7 @@ class L1Retriever:
         *,
         query: QueryInfo | None = None,
         dense_vec: FloatArray | None = None,
+        sparse_vec: SparseVector | None = None,
         exclude: Collection[str] = (),
         hidden: Collection[str] = (),
         probe: bool = False,
@@ -216,7 +226,7 @@ class L1Retriever:
         """一次查询的候选与分数（不打包）。
 
         query 可以传入改写过的问题分析（L2 用查询规划给出的时间区间替换规则解析的结果）；
-        dense_vec 是已经算好的查询向量（L2 把几个子查询一次向量化）；
+        dense_vec / sparse_vec 是已经算好的查询向量（L2 或 retrieve_many 批量向量化）；
         exclude 是不参与检索的轮与图片的 ID（已经在上下文里的），各路取完前 pool 条再去掉；
         hidden 是过期的记忆，在各路检索里就排除（见模块说明）。
 
@@ -231,7 +241,6 @@ class L1Retriever:
         started = time.perf_counter()
         query = query or analyze(question, question_time)
         with span("retrieve", route="l1", k=cfg.k, sparse=cfg.sparse) as record:
-            sparse_vec = None
             if dense_vec is None:
                 batch = self.embedder.embed([question], "query")
                 dense_vec = batch.dense[0]
