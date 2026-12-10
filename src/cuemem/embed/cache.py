@@ -8,6 +8,7 @@ from __future__ import annotations
 import logging
 import sqlite3
 import threading
+from collections import OrderedDict
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -18,6 +19,7 @@ from cuemem.embed.base import EmbeddingBatch, EmbedKind, FloatArray, SparseVecto
 from cuemem.store.files import spare_write
 
 CachedVector = tuple[FloatArray, SparseVector | None]
+_MEM_CACHE_MAX = 4096  # 单进程内存 L1 向量缓存上限（约 16 MB @ 1024d float32）
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +40,8 @@ class EmbeddingCache:
         )
         self._lock = threading.Lock()
         self._deletes = 0  # 删过几次条目（见 version）
+        self._mem: OrderedDict[str, CachedVector] = OrderedDict()
+        self._mem_version: tuple[int, int] | None = None
         with self._lock:
             try:
                 self._conn.execute("PRAGMA journal_mode=WAL")
@@ -51,26 +55,55 @@ class EmbeddingCache:
                 self._conn.close()
                 raise
 
+    def _sync_mem_locked(self) -> None:
+        """检查外部进程是否修改/删除了 SQLite 向量缓存；若版本变化则清空内存 L1 缓存。"""
+        if self._path is None:
+            return
+        changed = int(self._conn.execute("PRAGMA data_version").fetchone()[0])
+        ver = (self._deletes, changed)
+        if self._mem_version != ver:
+            self._mem.clear()
+            self._mem_version = ver
+
+    def _mem_put_locked(self, key: str, dense: FloatArray, sparse: SparseVector | None) -> None:
+        self._mem[key] = (dense, sparse)
+        self._mem.move_to_end(key)
+        while len(self._mem) > _MEM_CACHE_MAX:
+            self._mem.popitem(last=False)
+
     def get_many(self, keys: Sequence[str]) -> dict[str, CachedVector]:
         found: dict[str, CachedVector] = {}
         unique = list(dict.fromkeys(keys))
-        for start in range(0, len(unique), 500):
-            chunk = unique[start : start + 500]
-            placeholders = ", ".join("?" for _ in chunk)
-            with self._lock:
+        if not unique:
+            return found
+        with self._lock:
+            self._sync_mem_locked()
+            missing: list[str] = []
+            for key in unique:
+                cached = self._mem.get(key)
+                if cached is not None:
+                    self._mem.move_to_end(key)
+                    found[key] = (cached[0].copy(), cached[1])
+                else:
+                    missing.append(key)
+            for start in range(0, len(missing), 500):
+                chunk = missing[start : start + 500]
+                placeholders = ", ".join("?" for _ in chunk)
                 rows = self._conn.execute(
                     "SELECT key, dense, sparse_idx, sparse_val FROM embed_cache"
                     f" WHERE key IN ({placeholders})",
                     chunk,
                 ).fetchall()
-            for key, dense, sparse_idx, sparse_val in rows:
-                sparse = None
-                if sparse_idx is not None:
-                    sparse = SparseVector(
-                        indices=np.frombuffer(sparse_idx, dtype=np.uint32).tolist(),
-                        values=np.frombuffer(sparse_val, dtype=np.float32).tolist(),
-                    )
-                found[key] = (np.frombuffer(dense, dtype=np.float32).copy(), sparse)
+                for key, dense, sparse_idx, sparse_val in rows:
+                    sparse = None
+                    if sparse_idx is not None:
+                        sparse = SparseVector(
+                            indices=np.frombuffer(sparse_idx, dtype=np.uint32).tolist(),
+                            values=np.frombuffer(sparse_val, dtype=np.float32).tolist(),
+                        )
+                    vec = np.frombuffer(dense, dtype=np.float32).copy()
+                    self._mem_put_locked(key, vec, sparse)
+                    found[key] = (vec.copy(), sparse)
         return found
 
     def put_many(self, items: Sequence[tuple[str, FloatArray, SparseVector | None]]) -> None:
@@ -103,6 +136,9 @@ class EmbeddingCache:
                 self.failing = True
             else:
                 self.failing = False
+                self._sync_mem_locked()
+                for key, dense, sparse in items:
+                    self._mem_put_locked(key, np.array(dense, dtype=np.float32, copy=True), sparse)
 
     def delete_many(self, keys: Sequence[str]) -> int:
         """删除若干条缓存（遗忘时清理被删内容的向量：向量本身也可能泄露原文信息）。
@@ -113,6 +149,8 @@ class EmbeddingCache:
         deleted = 0
         unique = list(dict.fromkeys(keys))
         with self._lock:
+            for key in unique:
+                self._mem.pop(key, None)
             for start in range(0, len(unique), 500):
                 chunk = unique[start : start + 500]
                 marks = ", ".join("?" for _ in chunk)
@@ -123,6 +161,8 @@ class EmbeddingCache:
             self._conn.commit()
             if deleted:
                 self._deletes += 1
+                self._mem.clear()
+                self._mem_version = None
                 self._checkpoint()
         return deleted
 

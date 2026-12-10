@@ -28,6 +28,7 @@ hidden（第七轮体检 P5）：过期的记忆（MemorySystem.retrieve 的 hid
 
 from __future__ import annotations
 
+import re
 import time
 from collections import OrderedDict, defaultdict
 from collections.abc import Collection, Sequence
@@ -601,7 +602,13 @@ def _fact_moment(fact: Fact) -> datetime | None:
     return None
 
 
+_CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]+")
+
+
 def estimate_tokens(text: str) -> int:
     """粗略估计 token 数：汉字约 1 个 token 一个字，其他文字约 4 个字符一个 token。"""
-    cjk = sum(1 for c in text if "\u4e00" <= c <= "\u9fff")
-    return cjk + (len(text) - cjk) // 4 + 1
+    if text.isascii():
+        return len(text) // 4 + 1
+    non_cjk = len(_CJK_RUN_RE.sub("", text))
+    cjk = len(text) - non_cjk
+    return cjk + non_cjk // 4 + 1

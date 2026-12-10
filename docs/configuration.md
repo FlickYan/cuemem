@@ -202,6 +202,7 @@ API Key 不属于配置：它们放在环境变量或数据目录的 `.env` 里�
 | `deduplicate_excerpts` | `false` | 读取侧合并跨会话精确/近重复召回对话片段，避免重复内容挤占上下文预算 |
 | `annotate_conflicts` | `false` | 读取侧检测未对账的单值与正反极性当前事实冲突，并在上下文、MCP 清单与 Proxy 响应头中标注 |
 | `recency_half_life_days` | `null` | 指数时间新近性衰减半衰期（天，须 `> 0`）；仅在非历史、无明确时间区间的查询上温和优先近期对话（`null` 表示关闭） |
+| `mmr_lambda` | `null` | 读取侧 MMR 多样性重排权重（`0`–`1`）；越小越强调跨会话覆盖多样性，越大越贴近原始相关度（`null` 表示关闭） |
 
 ### `consolidation`
 
