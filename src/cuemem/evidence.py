@@ -236,52 +236,111 @@ def _block_chars(view: MemoryView, now: datetime) -> int:
     return len("\n\n".join([MEMORY_NOTE, *map(quote_memory, blocks)])) if blocks else 0
 
 
+def _drop_rounds(view: MemoryView, drop_order: list[int], count: int) -> MemoryView:
+    if count <= 0:
+        return view
+    dropped = set(drop_order[:count])
+    rounds = [hit for i, hit in enumerate(view.rounds) if i not in dropped]
+    if not view.media and not view.attach:
+        return replace(view, rounds=rounds)
+    kept = {m for hit in rounds for m in hit.unit.meta.get("media_ids", [])}
+    return replace(
+        view,
+        rounds=rounds,
+        media={k: v for k, v in view.media.items() if k in kept},
+        attach=[m for m in view.attach if m in kept],
+    )
+
+
+def _drop_facts(view: MemoryView, drop_order: list[int], count: int) -> MemoryView:
+    if count <= 0:
+        return view
+    dropped = set(drop_order[:count])
+    return replace(view, facts=[fh for i, fh in enumerate(view.facts) if i not in dropped])
+
+
+def _drop_rollup(view: MemoryView, drop_order: list[int], count: int) -> MemoryView:
+    if count <= 0 or view.rollup is None:
+        return view
+    entries = view.rollup.entries
+    if count >= len(entries):
+        return replace(view, rollup=None)
+    dropped = set(drop_order[:count])
+    remaining = tuple(e for i, e in enumerate(entries) if i not in dropped)
+    return replace(view, rollup=replace(view.rollup, entries=remaining, truncated=True))
+
+
 def fit_view(view: MemoryView, now: datetime, budget: int) -> tuple[MemoryView, bool]:
     """把视图减到证据块不超过 budget 个字符，返回（视图，是否去掉了东西或仍然放不下）。只在
     给了 max_chars 时用（第十轮体检 Q14：Claude Code 的钩子输出上限 10,000 字符，60 段对话的
     空间一次 context 就有两三万）。
 
-    每次去掉一整条再重排一遍，从不截断一条的中间：先是分数最低的对话片段，片段没有了再是
-    事实（先去掉沿版本链带出的，再按分数从低到高）。不按块里的顺序去：片段按时间、事实按主语
-    排列，从后往前截掉的是最新的片段，不是最不相关的。重排之后编号仍然从 1 连续，refs 与文字
-    对得上。去掉的片段里的图片（没有别的片段用到时）一并从 media 与 attach 里去掉。
+    v0.17 性能重写：沿用完全相同的淘汰顺序（对话片段 → 事实 → 聚合账本 → 冲突标注），但在每个
+    阶段内按单调性做二分查找，将 `_block_chars` 全量重排次数从 O(N) 降至 O(log N)，结果与逐条
+    淘汰逐字一致。
 
     画像与开头的说明不动：只剩它们还放不下时原样返回、标记为 True，由调用方决定。"""
-    removed = False
-    while _block_chars(view, now) > budget:
-        if view.rounds:
-            # 分数相同的去掉排在后面的
-            drop = min(range(len(view.rounds)), key=lambda i: (view.rounds[i].score, -i))
-            rounds = [hit for i, hit in enumerate(view.rounds) if i != drop]
-            kept = {m for hit in rounds for m in hit.unit.meta.get("media_ids", [])}
-            gone = set(view.rounds[drop].unit.meta.get("media_ids", [])) - kept
-            view = replace(
-                view,
-                rounds=rounds,
-                media={k: v for k, v in view.media.items() if k not in gone},
-                attach=[m for m in view.attach if m not in gone],
-            )
-        elif view.facts:
-            drop = min(
-                range(len(view.facts)),
-                key=lambda i: (not view.facts[i].via_chain, view.facts[i].score, -i),
-            )
-            view = replace(view, facts=[fh for i, fh in enumerate(view.facts) if i != drop])
-        elif view.rollup is not None and view.rollup.entries:
-            entries = view.rollup.entries
-            drop = min(
-                range(len(entries)),
-                key=lambda i: (entries[i].in_range, entries[i].mention_count, -i),
-            )
-            remaining = tuple(e for i, e in enumerate(entries) if i != drop)
-            rollup = replace(view.rollup, entries=remaining, truncated=True) if remaining else None
-            view = replace(view, rollup=rollup)
-        elif view.conflicts:
-            view = replace(view, conflicts=[])
-        else:
-            return view, True
-        removed = True
-    return view, removed
+    if _block_chars(view, now) <= budget:
+        return view, False
+
+    cur = view
+
+    # 阶段 1：按 (score 升序, 原索引降序) 淘汰对话片段
+    if cur.rounds:
+        round_order = sorted(range(len(cur.rounds)), key=lambda i: (cur.rounds[i].score, -i))
+        no_rounds = _drop_rounds(cur, round_order, len(cur.rounds))
+        if _block_chars(no_rounds, now) <= budget:
+            lo, hi = 1, len(cur.rounds)
+            while lo < hi:
+                mid = (lo + hi) // 2
+                if _block_chars(_drop_rounds(cur, round_order, mid), now) <= budget:
+                    hi = mid
+                else:
+                    lo = mid + 1
+            return _drop_rounds(cur, round_order, lo), True
+        cur = no_rounds
+
+    # 阶段 2：先淘汰沿版本链补齐的事实，再按 (score 升序, 原索引降序) 淘汰
+    if cur.facts:
+        fact_order = sorted(
+            range(len(cur.facts)),
+            key=lambda i: (not cur.facts[i].via_chain, cur.facts[i].score, -i),
+        )
+        no_facts = _drop_facts(cur, fact_order, len(cur.facts))
+        if _block_chars(no_facts, now) <= budget:
+            lo, hi = 1, len(cur.facts)
+            while lo < hi:
+                mid = (lo + hi) // 2
+                if _block_chars(_drop_facts(cur, fact_order, mid), now) <= budget:
+                    hi = mid
+                else:
+                    lo = mid + 1
+            return _drop_facts(cur, fact_order, lo), True
+        cur = no_facts
+
+    # 阶段 3：按 (in_range 升序, mention_count 升序, 原索引降序) 淘汰聚合账本条目
+    if cur.rollup is not None and cur.rollup.entries:
+        entries = cur.rollup.entries
+        rollup_order = sorted(
+            range(len(entries)),
+            key=lambda i: (entries[i].in_range, entries[i].mention_count, -i),
+        )
+        no_rollup = _drop_rollup(cur, rollup_order, len(entries))
+        if _block_chars(no_rollup, now) <= budget:
+            lo, hi = 1, len(entries)
+            while lo < hi:
+                mid = (lo + hi) // 2
+                if _block_chars(_drop_rollup(cur, rollup_order, mid), now) <= budget:
+                    hi = mid
+                else:
+                    lo = mid + 1
+            return _drop_rollup(cur, rollup_order, lo), True
+        cur = no_rollup
+
+    # 阶段 4：清空冲突标注
+    if cur.conflicts:
+        cur = replace(cur, conflicts=[])
+    return cur, True
 
 
 def evidence_from(

@@ -238,6 +238,8 @@ class RetrievalConfig(BaseModel):
     annotate_conflicts: bool = False
     # 指数时间新近性半衰期（天，v0.14）：非历史/非指定区间查询时温和提升近期对话排名（None 关闭）
     recency_half_life_days: float | None = Field(default=None, gt=0.0)
+    # MMR 多样性重排权重 λ（0–1，v0.17）：平衡相关性与跨会话覆盖度（None 关闭）
+    mmr_lambda: float | None = Field(default=None, ge=0.0, le=1.0)
 
 
 UnknownModel = Literal["remap", "reject"]

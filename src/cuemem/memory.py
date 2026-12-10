@@ -58,7 +58,14 @@ from cuemem.llm.client import LLMClient
 from cuemem.llm.ledger import Ledger
 from cuemem.read.agent import ToolReader
 from cuemem.read.bandit import OnlineGateCalibrator
-from cuemem.read.consistency import apply_recency_decay, deduplicate_hits, detect_fact_conflicts
+from cuemem.read.consistency import (
+    SpaceAuditReport,
+    apply_recency_decay,
+    audit_space_health,
+    deduplicate_hits,
+    detect_fact_conflicts,
+    mmr_rerank_hits,
+)
 from cuemem.read.controller import (
     DEFAULT_MODEL,
     HYBRID_BAND,
@@ -79,6 +86,7 @@ from cuemem.read.query import analyze as analyze_query
 from cuemem.read.reader import Reader
 from cuemem.read.rerank import Reranker
 from cuemem.read.rollup import RollupIndex
+from cuemem.read.timeline import EntityTimeline, build_entity_timeline
 from cuemem.store.files import (
     lock_database,
     opening,
@@ -2500,8 +2508,9 @@ class MemorySystem:
         1. `deduplicate_excerpts`（v0.13）：合并跨会话精确/近重复召回片段并清理孤立图片；
         2. `annotate_conflicts`（v0.14）：检测未对账单值/正反极性当前事实冲突并标注；
         3. `recency_half_life_days`（v0.14）：非历史/非指定时间区间查询的指数时间新近性温和重排；
-        4. `aggregation_rollup`（v0.12）：聚合计数/求和/列举题附带全空间去重结构化账本；
-        5. `adaptive_high_res`（v0.12）：视觉细节/读字/计数题将 Top-1 附图提至高分辨率。
+        4. `mmr_lambda`（v0.17）：基于 MMR 的跨会话多样性重排，避免同质片段挤占预算；
+        5. `aggregation_rollup`（v0.12）：聚合计数/求和/列举题附带全空间去重结构化账本；
+        6. `adaptive_high_res`（v0.12）：视觉细节/读字/计数题将 Top-1 附图提至高分辨率。
         """
         ret = self.settings.retrieval
         needs_query = (
@@ -2509,7 +2518,12 @@ class MemorySystem:
             or ret.adaptive_high_res
             or ret.recency_half_life_days is not None
         )
-        if not ret.deduplicate_excerpts and not ret.annotate_conflicts and not needs_query:
+        if (
+            not ret.deduplicate_excerpts
+            and not ret.annotate_conflicts
+            and ret.mmr_lambda is None
+            and not needs_query
+        ):
             return
         if ret.deduplicate_excerpts and len(view.rounds) > 1:
             deduped, removed = deduplicate_hits(view.rounds)
@@ -2522,24 +2536,56 @@ class MemorySystem:
                     view.attach = [m for m in view.attach if m in kept_media]
         if ret.annotate_conflicts and view.facts:
             view.conflicts = detect_fact_conflicts(view.facts)
-        if not needs_query:
-            return
-        q = analyze_query(question, when)
-        if (
-            ret.recency_half_life_days is not None
-            and len(view.rounds) > 1
-            and q.time_range is None
-            and not q.wants_first
-            and not q.wants_history
-        ):
-            view.rounds = apply_recency_decay(view.rounds, when, ret.recency_half_life_days)
-        if ret.aggregation_rollup and q.aggregation:
-            view.rollup = self._rollup_index(space_id).query(
-                q, seed_facts=view.facts, hidden=hidden
+        if needs_query:
+            q = analyze_query(question, when)
+            if (
+                ret.recency_half_life_days is not None
+                and len(view.rounds) > 1
+                and q.time_range is None
+                and not q.wants_first
+                and not q.wants_history
+            ):
+                view.rounds = apply_recency_decay(view.rounds, when, ret.recency_half_life_days)
+            if ret.aggregation_rollup and q.aggregation:
+                view.rollup = self._rollup_index(space_id).query(
+                    q, seed_facts=view.facts, hidden=hidden
+                )
+            if ret.adaptive_high_res and q.visual_detail and view.attach:
+                view.high_res_top1 = True
+                view.high_res_max_side = ret.high_res_visual_side
+        if ret.mmr_lambda is not None and len(view.rounds) > 2:
+            view.rounds = mmr_rerank_hits(view.rounds, lambda_mult=ret.mmr_lambda)
+
+    def entity_timeline(
+        self,
+        space_id: str,
+        entity: str,
+        *,
+        since: date | datetime | str | None = None,
+        until: date | datetime | str | None = None,
+        include_superseded: bool = True,
+        hide_expired: bool = True,
+        at: datetime | None = None,
+    ) -> EntityTimeline:
+        """重建指定实体的双时间轴演进视图（零 LLM 调用，自动避开过期事实）。"""
+        now = naive_local(at) if at is not None else datetime.now()
+        with self.reading(space_id):
+            hidden = self.expired_ids(space_id, now) if hide_expired else frozenset()
+            return build_entity_timeline(
+                self.db,
+                space_id,
+                entity,
+                since=since,
+                until=until,
+                include_superseded=include_superseded,
+                hidden_ids=hidden,
             )
-        if ret.adaptive_high_res and q.visual_detail and view.attach:
-            view.high_res_top1 = True
-            view.high_res_max_side = ret.high_res_visual_side
+
+    def audit_space(self, space_id: str, *, at: datetime | None = None) -> SpaceAuditReport:
+        """对指定记忆空间执行一次轻量零 LLM 健康与一致性审计。"""
+        now = naive_local(at) if at is not None else datetime.now()
+        with self.reading(space_id):
+            return audit_space_health(self.db, space_id, now=now)
 
     def _rollup_index(self, space_id: str) -> RollupIndex:
         """获取空间的结构化聚合倒排索引，按 `derived_version` O(1) 复用，上限 64 个空间。"""

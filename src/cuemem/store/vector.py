@@ -603,6 +603,7 @@ class VectorStore:
                 if points:
                     with target._lock, target._batched(name):
                         target._client.upsert(name, points=points)
+                    target._touch_mask(name)
                 counts[name] += len(points)
                 if offset is None:
                     break
@@ -640,6 +641,146 @@ class VectorStore:
         with self._lock:
             self._client.close()
 
+    def _local_query_dense(
+        self,
+        name: str,
+        query: list[float],
+        k: int,
+        query_filter: models.Filter | None,
+    ) -> list[VectorHit] | None:
+        """本地模式 COSINE 稠密检索快路径（v0.17，由 `_query` 在持有 `self._lock` 时调用）：
+        按 kind 缓存单位归一化后的子矩阵，跳过全集合 norm/除法、无关 kind 打分、全量 argsort
+        与 Pydantic 构造。
+
+        严格与 qdrant-client 本地模式逐位一致（含 float64 点积精度与同分逆序规则）；
+        若集合未安装 `_fast_mask`、过滤条件超出 kind/hidden_ids 或距离/结构不符则自动回退。"""
+        from qdrant_client.local.distances import EPSILON
+
+        if k <= 0:
+            return []
+        hidden_uuids: list[str] = []
+        wanted_kinds: frozenset[str] | None = None
+        if query_filter is not None:
+            wanted_kinds = _kind_only(query_filter)
+            if wanted_kinds is None:
+                parsed = _kind_and_hidden(query_filter)
+                if parsed is None:
+                    return None
+                wanted_kinds, hidden_uuids = parsed
+
+        local = getattr(self._client, "_client", None)
+        collection = getattr(local, "collections", {}).get(name)
+        if collection is None:
+            return None
+        # 若调用方/测试把 _payload_and_non_deleted_mask 换回了上游，遵循其覆写
+        mask_fn = getattr(collection, "_payload_and_non_deleted_mask", None)
+        if not (isinstance(mask_fn, functools.partial) and mask_fn.func is _fast_mask):
+            return None
+        get_params = getattr(collection, "get_vector_params", None)
+        if not callable(get_params) or get_params(DENSE).distance != models.Distance.COSINE:
+            return None
+        vectors = getattr(collection, "vectors", None)
+        payload = getattr(collection, "payload", None)
+        deleted = getattr(collection, "deleted", None)
+        deleted_per = getattr(collection, "deleted_per_vector", None)
+        ids_inv = getattr(collection, "ids_inv", None)
+        if not (
+            isinstance(vectors, dict)
+            and isinstance(payload, list)
+            and isinstance(deleted, np.ndarray)
+            and isinstance(deleted_per, dict)
+            and isinstance(ids_inv, list)
+        ):
+            return None
+        dense_arr = vectors.get(DENSE)
+        del_dense = deleted_per.get(DENSE)
+        if not isinstance(dense_arr, np.ndarray) or not isinstance(del_dense, np.ndarray):
+            return None
+        n_pay = len(payload)
+        if n_pay == 0:
+            return []
+
+        gen = getattr(collection, "_cuemem_mask_gen", 0)
+        cache = getattr(collection, "_cuemem_dense_cache", None)
+        if cache is None or cache[0] != gen or cache[1] != n_pay:
+            if not all(isinstance(p.get("kind"), str) for p in payload):
+                collection._cuemem_dense_cache = (gen, n_pay, False, {})
+                return None
+            cache = (gen, n_pay, True, {})
+            collection._cuemem_dense_cache = cache
+        elif not cache[2]:
+            return None
+
+        if wanted_kinds is not None and not wanted_kinds:
+            return []
+        kind_key = tuple(sorted(wanted_kinds)) if wanted_kinds is not None else ("*",)
+        buckets: dict[tuple[str, ...], Any] = cache[3]
+        entry = buckets.get(kind_key)
+        if entry is None:
+            # LocalCollection.deleted 是 int64 (0/1)，必须用 == 0 避免按位取反 ~1 == -2 仍判为真
+            alive = (deleted[:n_pay] == 0) & (del_dense[:n_pay] == 0)
+            if wanted_kinds is None:
+                idx_arr = np.flatnonzero(alive)
+            else:
+                kind_mask = np.fromiter(
+                    (payload[i].get("kind") in wanted_kinds for i in range(n_pay)),
+                    dtype=bool,
+                    count=n_pay,
+                )
+                idx_arr = np.flatnonzero(alive & kind_mask)
+            if idx_arr.size == 0:
+                entry = (None, [], idx_arr, None)
+            else:
+                mat32 = np.array(dense_arr[idx_arr], dtype=np.float32, copy=True)
+                norms = np.linalg.norm(mat32, axis=-1)[:, np.newaxis]
+                mat32 /= np.where(norms != 0.0, norms, EPSILON)
+                # 内存可控时缓存 float64（与 qdrant-client float64 点积逐位一致且免每次转换）
+                mat_cached: Any = (
+                    mat32.astype(np.float64) if mat32.nbytes <= 32 * 1024 * 1024 else mat32
+                )
+                u_ids = [str(payload[int(i)]["unit_id"]) for i in idx_arr]
+                entry = (mat_cached, u_ids, idx_arr, None)
+            buckets[kind_key] = entry
+
+        mat_any: Any
+        mat_any, u_ids, idx_arr, pos_map = entry
+        if mat_any is None or not u_ids:
+            return []
+
+        qa = np.asarray(query, dtype=np.float64)
+        qn = float(np.linalg.norm(qa))
+        qa = qa / (qn if qn != 0.0 else EPSILON)
+        scores = np.dot(mat_any, qa)
+
+        if hidden_uuids:
+            if pos_map is None:
+                pos_map = {ids_inv[int(orig)]: pos for pos, orig in enumerate(idx_arr)}
+                buckets[kind_key] = (mat_any, u_ids, idx_arr, pos_map)
+            has_hidden = False
+            for point_id in hidden_uuids:
+                pos = pos_map.get(point_id)
+                if pos is not None:
+                    if not has_hidden:
+                        scores = scores.copy()
+                        has_hidden = True
+                    scores[pos] = -np.inf
+
+        n_cand = len(u_ids)
+        if n_cand <= k:
+            order = np.argsort(scores, kind="mergesort")[::-1]
+        else:
+            part = np.argpartition(scores, n_cand - k)[n_cand - k :]
+            cutoff = float(scores[part].min())
+            above = np.flatnonzero(scores >= cutoff)
+            sub_order = np.argsort(scores[above], kind="mergesort")[::-1]
+            order = above[sub_order[:k]]
+
+        return [
+            VectorHit(unit_id=u_ids[int(pos)], score=float(scores[int(pos)]))
+            for pos in order
+            if scores[int(pos)] != -np.inf
+        ]
+
     def _query(
         self,
         space_id: str,
@@ -653,6 +794,10 @@ class VectorStore:
             if not self._client.collection_exists(name):
                 return []
             self._fast_kind_mask(name)
+            if not self.remote and using == DENSE and isinstance(query, list):
+                fast = self._local_query_dense(name, query, k, query_filter)
+                if fast is not None:
+                    return fast
             response = self._client.query_points(
                 name,
                 query=query,

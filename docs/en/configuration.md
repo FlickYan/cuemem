@@ -202,6 +202,7 @@ Retrieval sizes and the controller.
 | `deduplicate_excerpts` | `false` | Deduplicate exact and near-duplicate conversation excerpts across sessions at read time to save context budget |
 | `annotate_conflicts` | `false` | Detect unresolved single-value and polarity conflicts among current facts at read time and annotate context, MCP listings, and proxy headers |
 | `recency_half_life_days` | `null` | Optional exponential recency decay half-life in days (`> 0`); gently prefers newer excerpts on non-historical queries without explicit time ranges (`null` disables) |
+| `mmr_lambda` | `null` | Optional Maximal Marginal Relevance diversity weight (`0`–`1`) for retrieved excerpts; balances relevance against cross-session novelty (`null` disables) |
 
 ### `consolidation`
 

@@ -23,6 +23,7 @@ from cuemem.core.models import Fact, FactHit, Hit
 
 if TYPE_CHECKING:
     from cuemem.read.facts import MemoryView
+    from cuemem.store.sqlite import MemoryDB
 
 _NON_ALNUM = re.compile(r"[^a-z0-9\u4e00-\u9fff]+")
 _EN_WORD = re.compile(r"[a-z0-9]{2,}")
@@ -304,3 +305,187 @@ def apply_recency_decay(
         hit.model_copy(update={"score": boosted, "rank": rank})
         for rank, (boosted, _, _, hit) in enumerate(rescored, start=1)
     ]
+
+
+def mmr_rerank_hits(
+    hits: Sequence[Hit],
+    *,
+    lambda_mult: float = 0.7,
+    k: int | None = None,
+) -> list[Hit]:
+    """基于 Maximal Marginal Relevance (MMR) 对召回片段做多样性重排（零 LLM，v0.17）。
+
+    在保持高相关性片段靠前的同时，抑制跨会话高度重叠的同类论述挤占有限上下文预算：
+    `MMR(i) = lambda_mult * norm_rel(i) - (1 - lambda_mult) * max_{j in selected} Jaccard(i, j)`。
+    通过增量维护每个候选与已选集合的最大 Jaccard 相似度，将时间复杂度从 O(K²·N) 降至 O(K·N)。
+    """
+    n = len(hits)
+    limit = n if k is None else min(max(k, 0), n)
+    if limit <= 1 or n <= 1:
+        return [
+            hit.model_copy(update={"rank": rank}) for rank, hit in enumerate(hits[:limit], start=1)
+        ]
+
+    lam = min(1.0, max(0.0, float(lambda_mult)))
+    if lam >= 1.0:
+        return [
+            hit.model_copy(update={"rank": rank}) for rank, hit in enumerate(hits[:limit], start=1)
+        ]
+
+    scores = [float(hit.score) for hit in hits]
+    lo, hi = min(scores), max(scores)
+    if lo >= 0.0 and hi > 0.0:
+        # 非负相似度/RRF 分数按最高分比例归一化，保留高分候选之间的真实比例，
+        # 避免 min-max 把第 k 名的高相关片段强行压成 0.0
+        rel = [s / hi for s in scores]
+    else:
+        span = hi - lo
+        rel = [(s - lo) / span if span > 0.0 else 1.0 for s in scores]
+    shingles = [_shingles(hit.unit.text) for hit in hits]
+
+    # 第一条始终取原始相关性最高者（同分按原顺序）
+    first = max(range(n), key=lambda i: (rel[i], scores[i], -i))
+    selected: list[int] = [first]
+    remaining: list[int] = [i for i in range(n) if i != first]
+    max_sim: list[float] = [0.0] * n
+    last = first
+
+    while len(selected) < limit and remaining:
+        last_sh = shingles[last]
+        best_pos = 0
+        best_key: tuple[float, float, int] | None = None
+        for pos, idx in enumerate(remaining):
+            if last_sh and shingles[idx]:
+                sim = _jaccard(shingles[idx], last_sh)
+                if sim > max_sim[idx]:
+                    max_sim[idx] = sim
+            mmr = lam * rel[idx] - (1.0 - lam) * max_sim[idx]
+            key = (mmr, scores[idx], -idx)
+            if best_key is None or key > best_key:
+                best_key = key
+                best_pos = pos
+        last = remaining.pop(best_pos)
+        selected.append(last)
+
+    return [
+        hits[idx].model_copy(update={"rank": rank}) for rank, idx in enumerate(selected, start=1)
+    ]
+
+
+@dataclass(frozen=True)
+class SpaceAuditReport:
+    """记忆空间健康与一致性诊断报告（零 LLM，v0.17）。"""
+
+    space_id: str
+    sessions: int
+    rounds: int
+    media: int
+    entities: int
+    facts_total: int
+    facts_current: int
+    facts_superseded: int
+    facts_corrected: int
+    facts_negated: int
+    expired_items: int
+    conflict_count: int
+    conflicts: tuple[FactConflict, ...]
+    jobs_pending: int
+    jobs_failed: int
+    flags: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "space_id": self.space_id,
+            "sessions": self.sessions,
+            "rounds": self.rounds,
+            "media": self.media,
+            "entities": self.entities,
+            "facts_total": self.facts_total,
+            "facts_current": self.facts_current,
+            "facts_superseded": self.facts_superseded,
+            "facts_corrected": self.facts_corrected,
+            "facts_negated": self.facts_negated,
+            "expired_items": self.expired_items,
+            "conflict_count": self.conflict_count,
+            "conflicts": [
+                {
+                    "kind": c.kind,
+                    "subject": c.subject,
+                    "predicate": c.predicate,
+                    "fact_ids": list(c.fact_ids),
+                    "objects": list(c.objects),
+                }
+                for c in self.conflicts
+            ],
+            "jobs_pending": self.jobs_pending,
+            "jobs_failed": self.jobs_failed,
+            "flags": list(self.flags),
+        }
+
+
+def audit_space_health(
+    db: MemoryDB,
+    space_id: str,
+    *,
+    now: datetime | None = None,
+) -> SpaceAuditReport:
+    """对整个记忆空间执行一次轻量零 LLM 健康与一致性审计。"""
+    from cuemem.expiry import expired_ids
+
+    when = now.replace(tzinfo=None) if now is not None else datetime.now()
+    stats = db.space_stats(space_id)
+    facts = db.get_facts(space_id)
+    entities = db.get_entities(space_id)
+    jobs = db.job_counts(space_id)
+    expired = expired_ids(db, space_id, when)
+
+    facts_current = 0
+    facts_superseded = 0
+    facts_corrected = 0
+    facts_negated = 0
+    active_facts: list[Fact] = []
+    for fact in facts:
+        if fact.is_current:
+            facts_current += 1
+            if fact.id not in expired:
+                active_facts.append(fact)
+        else:
+            facts_superseded += 1
+            if fact.supersede_reason == "corrected":
+                facts_corrected += 1
+        if fact.negated:
+            facts_negated += 1
+
+    conflicts = tuple(detect_fact_conflicts(active_facts))
+    jobs_pending = jobs.get("pending", 0) + jobs.get("running", 0)
+    jobs_failed = jobs.get("failed", 0)
+
+    flags: list[str] = []
+    if conflicts:
+        flags.append("unresolved_conflicts")
+    if jobs_failed > 0:
+        flags.append("failed_consolidation_jobs")
+    if jobs_pending > 0:
+        flags.append("pending_consolidation_jobs")
+    total_units = stats["rounds"] + facts_current
+    if total_units > 0 and len(expired) / max(1, total_units + len(expired)) >= 0.25:
+        flags.append("high_expiry_ratio")
+
+    return SpaceAuditReport(
+        space_id=space_id,
+        sessions=stats["sessions"],
+        rounds=stats["rounds"],
+        media=stats["media"],
+        entities=len(entities),
+        facts_total=len(facts),
+        facts_current=facts_current,
+        facts_superseded=facts_superseded,
+        facts_corrected=facts_corrected,
+        facts_negated=facts_negated,
+        expired_items=len(expired),
+        conflict_count=len(conflicts),
+        conflicts=conflicts,
+        jobs_pending=jobs_pending,
+        jobs_failed=jobs_failed,
+        flags=tuple(flags),
+    )
